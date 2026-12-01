@@ -1,0 +1,49 @@
+import { getDb } from '../../config/db';
+import { AppDb } from '../../db';
+import { toWibYearMonth } from '../../shared/time/wib';
+import { SpaceContext } from '../../shared/types/express';
+import { MonthlySummaryDto, SummariesRepository } from './repository';
+
+export class SummariesService {
+  constructor(
+    private readonly repo: SummariesRepository = new SummariesRepository(),
+    private readonly dbProvider: () => Promise<AppDb> = getDb
+  ) {}
+
+  async getMonthlySummary(spaceContext: SpaceContext, yearMonth: string): Promise<MonthlySummaryDto> {
+    const db = await this.dbProvider();
+    const currentWibMonth = toWibYearMonth();
+
+    if (yearMonth < currentWibMonth) {
+      const snapshot = await this.repo.findSnapshotByMonth(db, spaceContext.spaceId, yearMonth);
+      if (snapshot) {
+        return {
+          yearMonth: snapshot.yearMonth,
+          source: 'snapshot',
+          totalRegularIncome: Number(snapshot.totalRegularIncome),
+          totalRegularExpense: Number(snapshot.totalRegularExpense),
+          netRegularCashflow: Number(snapshot.totalRegularIncome) - Number(snapshot.totalRegularExpense),
+          totalAssetPurchases: Number(snapshot.totalAssetPurchases),
+          totalAssetSales: Number(snapshot.totalAssetSales),
+          debtLoanFlows: {
+            totalBorrowed: Number(snapshot.totalBorrowed),
+            totalDebtRepaid: Number(snapshot.totalDebtRepaid),
+            totalLent: Number(snapshot.totalLent),
+            totalLoanCollected: Number(snapshot.totalLoanCollected)
+          },
+          danaSisa: {
+            openingBalance: Number(snapshot.danaSisaOpening),
+            inflows: Number(snapshot.danaSisaInflows),
+            spent: Number(snapshot.danaSisaSpent),
+            rolloverIn: Number(snapshot.danaSisaRolloverIn),
+            closingBalance: Number(snapshot.danaSisaClosing),
+            usagePct: Number(snapshot.danaSisaUsagePct)
+          },
+          categoryBreakdown: snapshot.categoryBreakdown
+        };
+      }
+    }
+
+    return this.repo.computeMonthlySummaryLive(db, spaceContext.spaceId, yearMonth);
+  }
+}

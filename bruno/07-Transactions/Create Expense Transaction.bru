@@ -1,0 +1,27 @@
+meta {
+  name: Create Expense Transaction
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/api/v1/transactions
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+body:json {
+  {
+    "type": "expense",
+    "walletId": "{{walletId}}",
+    "categoryId": "{{categoryId}}",
+    "amount": 50000,
+    "occurredDate": "2026-11-30",
+    "note": "Lunch",
+    "source": "manual"
+  }
+}

@@ -1,0 +1,30 @@
+meta {
+  name: Create Asset Buy Trade
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/api/v1/asset-trades
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+body:json {
+  {
+    "side": "buy",
+    "rdnWalletId": "{{walletId}}",
+    "expenseCategoryId": "{{categoryId}}",
+    "assetType": "stock",
+    "symbol": "BBCA",
+    "name": "Bank Central Asia",
+    "quantity": "100",
+    "totalAmount": 1000000,
+    "occurredDate": "2026-11-30",
+    "note": "Buy 1 lot BBCA (fees included)"
+  }
+}

@@ -1,0 +1,24 @@
+meta {
+  name: AI Ingest Preview
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/api/v1/ai/ingest
+  body: json
+  auth: none
+}
+
+headers {
+  X-Api-Key: {{apiKey}}
+}
+
+body:json {
+  {
+    "text": "Beli kopi 35rb pakai BCA kategori Jajan",
+    "sourceChannel": "telegram",
+    "mode": "preview",
+    "occurredDate": "2026-11-30"
+  }
+}

@@ -1,0 +1,28 @@
+meta {
+  name: Create Debt Event
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/api/v1/debt-events
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+body:json {
+  {
+    "partyId": "{{partyId}}",
+    "kind": "debt_repayment",
+    "walletId": "{{walletId}}",
+    "expenseCategoryId": "{{categoryId}}",
+    "amount": 150000,
+    "occurredDate": "2026-11-30",
+    "dueDate": null,
+    "note": "Cicilan 1 dan 2"
+  }
+}

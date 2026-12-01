@@ -1,0 +1,15 @@
+meta {
+  name: Get Monthly Budgets
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/api/v1/budgets?yearMonth=2026-11
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}

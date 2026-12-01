@@ -1,0 +1,21 @@
+meta {
+  name: Create Space
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/api/v1/space
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+body:json {
+  {
+    "name": "Rumah Tangga"
+  }
+}

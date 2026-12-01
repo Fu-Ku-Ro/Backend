@@ -1,0 +1,15 @@
+meta {
+  name: List Asset Holdings
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/api/v1/asset-holdings
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
