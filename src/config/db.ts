@@ -1,4 +1,3 @@
-import { drizzle } from 'drizzle-orm/postgres-js';
 import type { Sql } from 'postgres' with { 'resolution-mode': 'import' };
 import { AppDb, schema } from '../db';
 import { requireEnvVar } from './env';
@@ -19,7 +18,10 @@ export async function getDb(): Promise<AppDb> {
   if (!dbInitPromise) {
     dbInitPromise = (async () => {
       try {
-        const { default: postgres } = await import('postgres');
+        const [{ default: postgres }, { drizzle }] = await Promise.all([
+          import('postgres'),
+          import('drizzle-orm/postgres-js')
+        ]);
         const databaseUrl = requireEnvVar('DATABASE_URL');
         const client = postgres(databaseUrl, {
           prepare: false,
@@ -30,8 +32,9 @@ export async function getDb(): Promise<AppDb> {
           connect_timeout: 10
         });
         sqlClient = client;
-        drizzleDb = drizzle(client, { schema });
-        return drizzleDb;
+        const db = drizzle(client, { schema }) as unknown as AppDb;
+        drizzleDb = db;
+        return db;
       } catch (error) {
         dbInitPromise = null;
         sqlClient = null;
