@@ -1,12 +1,12 @@
 import { z } from 'zod';
-import { wibDateSchema } from '../../shared/http/validation';
+import { safeIdrAmountSchema, safePageSchema, uuidSchema, wibDateSchema } from '../../shared/http/validation';
 
 export const scheduleIdParamsSchema = z.strictObject({
-  scheduleId: z.uuid()
+  scheduleId: uuidSchema
 });
 
 export const logIdParamsSchema = z.strictObject({
-  logId: z.uuid()
+  logId: uuidSchema
 });
 
 export const listRecurringSchedulesQuerySchema = z.strictObject({
@@ -15,18 +15,18 @@ export const listRecurringSchedulesQuerySchema = z.strictObject({
 });
 
 export const listRecurringLogsQuerySchema = z.strictObject({
-  page: z.coerce.number().int().min(1).default(1),
+  page: safePageSchema,
   limit: z.coerce.number().int().min(1).max(100).default(20),
-  scheduleId: z.uuid().optional(),
+  scheduleId: uuidSchema.optional(),
   status: z.enum(['succeeded', 'failed', 'manually_retried']).optional()
 });
 
 export const createRecurringScheduleBodySchema = z.strictObject({
   purpose: z.enum(['rule_income', 'fixed_expense']),
   frequency: z.enum(['daily', 'weekly', 'monthly', 'yearly']),
-  walletId: z.uuid(),
-  categoryId: z.uuid(),
-  amount: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  walletId: uuidSchema,
+  categoryId: uuidSchema,
+  amount: safeIdrAmountSchema,
   dayOfWeek: z.number().int().min(0).max(6).nullable().optional(),
   dayOfMonth: z.number().int().min(1).max(31).nullable().optional(),
   monthOfYear: z.number().int().min(1).max(12).nullable().optional(),
@@ -37,9 +37,9 @@ export const createRecurringScheduleBodySchema = z.strictObject({
 
 export const updateRecurringScheduleBodySchema = z
   .strictObject({
-    amount: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
-    walletId: z.uuid().optional(),
-    categoryId: z.uuid().optional(),
+    amount: safeIdrAmountSchema.optional(),
+    walletId: uuidSchema.optional(),
+    categoryId: uuidSchema.optional(),
     status: z.enum(['active', 'paused']).optional(),
     dayOfWeek: z.number().int().min(0).max(6).nullable().optional(),
     dayOfMonth: z.number().int().min(1).max(31).nullable().optional(),

@@ -31,7 +31,12 @@ export class RecurringController {
 
   updateSchedule = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.updateSchedule(req.spaceContext!, String(req.params.scheduleId), req.body);
+      const result = await this.service.updateSchedule(
+        req.spaceContext!,
+        req.user!,
+        String(req.params.scheduleId),
+        req.body
+      );
       sendSuccess(res, result);
       return;
     } catch (err) {
@@ -41,7 +46,7 @@ export class RecurringController {
 
   deleteSchedule = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.deleteSchedule(req.spaceContext!, String(req.params.scheduleId));
+      const result = await this.service.deleteSchedule(req.spaceContext!, req.user!, String(req.params.scheduleId));
       sendSuccess(res, result);
       return;
     } catch (err) {

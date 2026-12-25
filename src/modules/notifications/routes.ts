@@ -4,7 +4,7 @@ import { requireSpaceMembership, SpaceMembershipLoader } from '../../shared/midd
 import { validate } from '../../shared/middlewares/validate';
 import { defaultSpaceMembershipLoader } from '../spaces/routes';
 import { NotificationsController } from './controller';
-import { listNotificationsQuerySchema, notificationIdParamsSchema } from './schema';
+import { listNotificationsQuerySchema, markAllReadBodySchema, notificationIdParamsSchema } from './schema';
 import { NotificationsService } from './service';
 
 export function createNotificationsRouter(options?: {
@@ -21,7 +21,7 @@ export function createNotificationsRouter(options?: {
   );
 
   router.get('/', validate({ query: listNotificationsQuerySchema }), controller.listNotifications);
-  router.post('/read-all', controller.markAllRead);
+  router.post('/read-all', validate({ body: markAllReadBodySchema }), controller.markAllRead);
   router.patch('/:notificationId/read', validate({ params: notificationIdParamsSchema }), controller.markRead);
 
   return router;

@@ -9,7 +9,19 @@ import { SpacesService } from '../../src/modules/spaces/service';
 import { listTransactionsQuerySchema } from '../../src/modules/transactions/schema';
 import { WalletsRepository } from '../../src/modules/wallets/repository';
 import { listWalletOpsQuerySchema, listWalletsQuerySchema } from '../../src/modules/wallets/schema';
+import { SpaceGuardExecutor } from '../../src/shared/domain/spaceGuards';
 import { ErrorCodes } from '../../src/shared/errors/errorCodes';
+
+const ownerSpaceGuard: SpaceGuardExecutor = {
+  verifyLiveSpaceAccess: vi.fn(async (_tx, spaceId) => ({
+    spaceId,
+    role: 'owner' as const,
+    status: 'active' as const,
+    ownerTier: 'pro' as const
+  })),
+  isMonthSealed: vi.fn().mockResolvedValue(false),
+  assertMonthNotSealed: vi.fn().mockResolvedValue(undefined)
+};
 
 const SPACE_ID = '11111111-1111-4111-8111-111111111111';
 const OWNER_USER_ID = '22222222-2222-4222-8222-222222222222';
@@ -55,11 +67,12 @@ describe('Milestone 3 PostgreSQL SQL, concurrency, and schema fixes', () => {
     const calls: Array<{ id: string; role: string; status: string }> = [];
     const repo = {
       lockSpaceRow: vi.fn().mockResolvedValue({ id: SPACE_ID }),
-      listSpaceMembershipsDetailed: vi.fn().mockResolvedValue([
+      listSpaceMembershipsCore: vi.fn().mockResolvedValue([
         {
           membershipId: OWNER_MEM_ID,
           userId: OWNER_USER_ID,
           email: 'owner@example.com',
+          displayName: 'Owner',
           role: 'owner',
           status: 'active',
           joinedAt: new Date('2026-01-01T00:00:00Z'),
@@ -69,12 +82,14 @@ describe('Milestone 3 PostgreSQL SQL, concurrency, and schema fixes', () => {
           membershipId: MEMBER_MEM_ID,
           userId: MEMBER_USER_ID,
           email: 'member@example.com',
+          displayName: 'Member',
           role: 'member',
           status: 'active',
           joinedAt: new Date('2026-01-02T00:00:00Z'),
           planTier: 'pro'
         }
       ]),
+      deleteMemberPermissions: vi.fn().mockResolvedValue(undefined),
       findTierConfig: vi.fn().mockResolvedValue({ additionalWalletLimit: null, maxMembers: 10 }),
       listSpaceWalletsForTier: vi
         .fn()
@@ -101,9 +116,10 @@ describe('Milestone 3 PostgreSQL SQL, concurrency, and schema fixes', () => {
       transaction: vi.fn(async (cb: (client: unknown) => Promise<unknown>) => cb(tx))
     } as unknown as AppDb;
 
-    const service = new SpacesService(repo, async () => db);
+    const service = new SpacesService(repo, async () => db, ownerSpaceGuard);
     await service.transferOwnership(
       { spaceId: SPACE_ID, role: 'owner', status: 'active', ownerTier: 'pro' },
+      { id: OWNER_USER_ID, email: 'owner@example.com' },
       { targetMembershipId: MEMBER_MEM_ID, confirmDowngrade: false }
     );
 
@@ -131,7 +147,7 @@ describe('Milestone 3 PostgreSQL SQL, concurrency, and schema fixes', () => {
       transaction: vi.fn(async (cb: (client: unknown) => Promise<unknown>) => cb({}))
     } as unknown as AppDb;
 
-    const service = new PermissionsService(repo, async () => db);
+    const service = new PermissionsService(repo, async () => db, ownerSpaceGuard);
     await service.replaceMemberPermissions(
       { spaceId: SPACE_ID, role: 'owner', status: 'active', ownerTier: 'pro' },
       { id: OWNER_USER_ID, email: 'owner@example.com' },
@@ -147,6 +163,7 @@ describe('Milestone 3 PostgreSQL SQL, concurrency, and schema fixes', () => {
     const pgUniqueErr = Object.assign(new Error('duplicate key'), { code: '23505' });
     const repo = {
       ensureUserExists: vi.fn().mockResolvedValue(undefined),
+      lockUserRow: vi.fn().mockResolvedValue({ planTier: 'free' }),
       countRecentFailedInviteAttempts: vi.fn().mockResolvedValue(0),
       findInviteByHash: vi.fn().mockResolvedValue({
         id: 'inv-1',
@@ -157,7 +174,7 @@ describe('Milestone 3 PostgreSQL SQL, concurrency, and schema fixes', () => {
       lockSpaceRow: vi.fn().mockResolvedValue(undefined),
       getSpaceOverview: vi.fn().mockResolvedValue({ id: SPACE_ID, name: 'Family', ownerTier: 'pro' }),
       findTierConfig: vi.fn().mockResolvedValue({ maxMembers: 10, additionalWalletLimit: null }),
-      listSpaceMembershipsDetailed: vi.fn().mockResolvedValue([]),
+      listSpaceMembershipsCore: vi.fn().mockResolvedValue([]),
       claimInviteAtomically: vi.fn().mockResolvedValue(true),
       createMemberMembership: vi.fn().mockRejectedValue(pgUniqueErr)
     } as unknown as SpacesRepository;

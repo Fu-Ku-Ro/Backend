@@ -27,13 +27,17 @@ function parseCalendarDate(value: string, label: string): { year: number; month:
   if (!parts) {
     throw new AppError(ErrorCodes.RECURRING_INVALID_SCHEDULE, 400, `${label} must be a valid YYYY-MM-DD date`);
   }
+  if (parts.year < 2020) {
+    throw new AppError(ErrorCodes.RECURRING_INVALID_SCHEDULE, 400, `${label} must be in year 2020 or later`);
+  }
   return parts;
 }
 
 function addDaysToCalendarDate(dateStr: string, days: number): string {
   const { year, month, day } = parseCalendarDate(dateStr, 'date');
-  const shifted = new Date(Date.UTC(year, month - 1, day + days));
-  const y = shifted.getUTCFullYear();
+  const shifted = new Date(0);
+  shifted.setUTCFullYear(year, month - 1, day + days);
+  const y = String(shifted.getUTCFullYear()).padStart(4, '0');
   const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
   const d = String(shifted.getUTCDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
@@ -41,7 +45,9 @@ function addDaysToCalendarDate(dateStr: string, days: number): string {
 
 function getDayOfWeekFromCalendarDate(dateStr: string): number {
   const { year, month, day } = parseCalendarDate(dateStr, 'date');
-  return new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  const dt = new Date(0);
+  dt.setUTCFullYear(year, month - 1, day);
+  return dt.getUTCDay();
 }
 
 function assertWeeklyDay(dayOfWeek: number | null | undefined): number {
@@ -181,6 +187,83 @@ export function computeNextRunDateWib(input: ComputeNextRunInput): string | null
       const { monthOfYear, dayOfMonth } = assertYearlyFields(input.monthOfYear, input.dayOfMonth);
       nextDate = normalizeDayOfMonth(current.year + 1, monthOfYear, dayOfMonth);
       break;
+    }
+  }
+
+  if (input.endDate !== undefined && input.endDate !== null && nextDate > input.endDate) {
+    return null;
+  }
+
+  return nextDate;
+}
+
+export interface AdvanceRunDateInput {
+  frequency: RecurringFrequency;
+  currentRunDate: string;
+  minDate: string;
+  inclusive: boolean;
+  dayOfWeek?: number | null;
+  dayOfMonth?: number | null;
+  monthOfYear?: number | null;
+  endDate?: string | null;
+}
+
+/**
+ * Jumps in O(1) time to the first valid WIB recurring date >= minDate (inclusive)
+ * or strictly > minDate (exclusive), preventing unbounded while-loop CPU stalls.
+ */
+export function advanceRunDateToAtLeastWib(input: AdvanceRunDateInput): string | null {
+  parseCalendarDate(input.currentRunDate, 'currentRunDate');
+  parseCalendarDate(input.minDate, 'minDate');
+  if (input.endDate !== undefined && input.endDate !== null) {
+    parseCalendarDate(input.endDate, 'endDate');
+  }
+
+  const satisfiesBound = (candidate: string) =>
+    input.inclusive ? candidate >= input.minDate : candidate > input.minDate;
+
+  let nextDate: string;
+  if (satisfiesBound(input.currentRunDate)) {
+    nextDate = input.currentRunDate;
+  } else {
+    const targetDate = input.inclusive ? input.minDate : addDaysToCalendarDate(input.minDate, 1);
+    const targetParts = parseCalendarDate(targetDate, 'targetDate');
+
+    switch (input.frequency) {
+      case 'daily': {
+        nextDate = targetDate;
+        break;
+      }
+      case 'weekly': {
+        const targetDow =
+          input.dayOfWeek !== undefined && input.dayOfWeek !== null
+            ? assertWeeklyDay(input.dayOfWeek)
+            : getDayOfWeekFromCalendarDate(input.currentRunDate);
+        const curDow = getDayOfWeekFromCalendarDate(targetDate);
+        const delta = (targetDow - curDow + 7) % 7;
+        nextDate = addDaysToCalendarDate(targetDate, delta);
+        break;
+      }
+      case 'monthly': {
+        const targetDom = assertMonthlyDay(input.dayOfMonth);
+        let candidate = normalizeDayOfMonth(targetParts.year, targetParts.month, targetDom);
+        if (candidate < targetDate) {
+          const nextMonthStr = getNextYearMonth(targetDate.slice(0, 7));
+          const [ny, nm] = nextMonthStr.split('-').map(Number);
+          candidate = normalizeDayOfMonth(ny, nm, targetDom);
+        }
+        nextDate = candidate;
+        break;
+      }
+      case 'yearly': {
+        const { monthOfYear, dayOfMonth } = assertYearlyFields(input.monthOfYear, input.dayOfMonth);
+        let candidate = normalizeDayOfMonth(targetParts.year, monthOfYear, dayOfMonth);
+        if (candidate < targetDate) {
+          candidate = normalizeDayOfMonth(targetParts.year + 1, monthOfYear, dayOfMonth);
+        }
+        nextDate = candidate;
+        break;
+      }
     }
   }
 

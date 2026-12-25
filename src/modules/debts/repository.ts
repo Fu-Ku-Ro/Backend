@@ -17,20 +17,29 @@ export type LockedContractRow = {
 };
 
 export class DebtsRepository {
-  async listPartiesWithActiveContracts(db: DbExecutor, spaceId: string) {
-    const [parties, activeContracts] = await Promise.all([
-      db
-        .select()
-        .from(debtLoanParties)
-        .where(eq(debtLoanParties.spaceId, spaceId))
-        .orderBy(asc(debtLoanParties.name), asc(debtLoanParties.id)),
-      db
-        .select()
-        .from(debtLoanContracts)
-        .where(and(eq(debtLoanContracts.spaceId, spaceId), eq(debtLoanContracts.status, 'active')))
-    ]);
-
-    return { parties, activeContracts };
+  async listPartiesWithStats(db: DbExecutor, spaceId: string, todayWib: string) {
+    return db
+      .select({
+        id: debtLoanParties.id,
+        name: debtLoanParties.name,
+        contact: debtLoanParties.contact,
+        note: debtLoanParties.note,
+        createdAt: debtLoanParties.createdAt,
+        updatedAt: debtLoanParties.updatedAt,
+        totalDebtRemaining: sql<number>`coalesce(sum(${debtLoanContracts.remainingBalance}) filter (where ${debtLoanContracts.status} = 'active' and ${debtLoanContracts.direction} = 'debt'), 0)::bigint`,
+        totalLoanRemaining: sql<number>`coalesce(sum(${debtLoanContracts.remainingBalance}) filter (where ${debtLoanContracts.status} = 'active' and ${debtLoanContracts.direction} = 'loan'), 0)::bigint`,
+        activeDebtCount: sql<number>`count(${debtLoanContracts.id}) filter (where ${debtLoanContracts.status} = 'active' and ${debtLoanContracts.direction} = 'debt')::int`,
+        activeLoanCount: sql<number>`count(${debtLoanContracts.id}) filter (where ${debtLoanContracts.status} = 'active' and ${debtLoanContracts.direction} = 'loan')::int`,
+        overdueCount: sql<number>`count(${debtLoanContracts.id}) filter (where ${debtLoanContracts.status} = 'active' and ${debtLoanContracts.dueDate} is not null and ${debtLoanContracts.dueDate} < ${todayWib}::date)::int`
+      })
+      .from(debtLoanParties)
+      .leftJoin(
+        debtLoanContracts,
+        and(eq(debtLoanContracts.partyId, debtLoanParties.id), eq(debtLoanContracts.spaceId, spaceId))
+      )
+      .where(eq(debtLoanParties.spaceId, spaceId))
+      .groupBy(debtLoanParties.id)
+      .orderBy(asc(debtLoanParties.name), asc(debtLoanParties.id));
   }
 
   async hasAnyMemberExpensePermission(db: DbExecutor, spaceId: string, userId: string): Promise<boolean> {
@@ -64,8 +73,17 @@ export class DebtsRepository {
     return created;
   }
 
-  async updateParty(tx: DbExecutor, partyId: string, values: Partial<typeof debtLoanParties.$inferInsert>) {
-    const [updated] = await tx.update(debtLoanParties).set(values).where(eq(debtLoanParties.id, partyId)).returning();
+  async updateParty(
+    tx: DbExecutor,
+    spaceId: string,
+    partyId: string,
+    values: Partial<typeof debtLoanParties.$inferInsert>
+  ) {
+    const [updated] = await tx
+      .update(debtLoanParties)
+      .set(values)
+      .where(and(eq(debtLoanParties.id, partyId), eq(debtLoanParties.spaceId, spaceId)))
+      .returning();
     return updated;
   }
 
@@ -112,6 +130,7 @@ export class DebtsRepository {
 
   async updateContractSettlement(
     tx: DbExecutor,
+    spaceId: string,
     contractId: string,
     remainingBalance: number,
     completed: boolean,
@@ -125,7 +144,7 @@ export class DebtsRepository {
         completedAt: completed ? now : null,
         updatedAt: now
       })
-      .where(eq(debtLoanContracts.id, contractId));
+      .where(and(eq(debtLoanContracts.id, contractId), eq(debtLoanContracts.spaceId, spaceId)));
   }
 
   async insertEvent(tx: DbExecutor, values: typeof debtLoanEvents.$inferInsert) {

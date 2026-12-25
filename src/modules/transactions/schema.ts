@@ -1,38 +1,43 @@
 import { z } from 'zod';
-import { wibDateSchema } from '../../shared/http/validation';
+import { safeIdrAmountSchema, safePageSchema, uuidSchema, wibDateSchema } from '../../shared/http/validation';
 
 const YEAR_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
 export const transactionIdParamsSchema = z.strictObject({
-  transactionId: z.uuid()
+  transactionId: uuidSchema
 });
 
-export const listTransactionsQuerySchema = z.strictObject({
-  page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(100).default(20),
-  yearMonth: z.string().regex(YEAR_MONTH_RE, 'yearMonth must be YYYY-MM').optional(),
-  fromDate: wibDateSchema.optional(),
-  toDate: wibDateSchema.optional(),
-  type: z.enum(['income', 'expense']).optional(),
-  walletId: z.uuid().optional(),
-  categoryId: z.uuid().optional(),
-  source: z.enum(['manual', 'ocr', 'recurring', 'ai_chat']).optional(),
-  createdBy: z.uuid().optional(),
-  sortBy: z.enum(['occurredDate', 'amount', 'createdAt']).default('occurredDate'),
-  sortOrder: z.enum(['asc', 'desc']).default('desc')
-});
+export const listTransactionsQuerySchema = z
+  .strictObject({
+    page: safePageSchema,
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+    yearMonth: z.string().regex(YEAR_MONTH_RE, 'yearMonth must be YYYY-MM').optional(),
+    fromDate: wibDateSchema.optional(),
+    toDate: wibDateSchema.optional(),
+    type: z.enum(['income', 'expense']).optional(),
+    walletId: uuidSchema.optional(),
+    categoryId: uuidSchema.optional(),
+    source: z.enum(['manual', 'ocr', 'recurring', 'ai_chat']).optional(),
+    createdBy: uuidSchema.optional(),
+    sortBy: z.enum(['occurredDate', 'amount', 'createdAt']).default('occurredDate'),
+    sortOrder: z.enum(['asc', 'desc']).default('desc')
+  })
+  .refine((q) => !q.fromDate || !q.toDate || q.fromDate <= q.toDate, {
+    message: 'fromDate cannot be later than toDate',
+    path: ['fromDate']
+  });
 
 const allocationItemSchema = z.strictObject({
-  categoryId: z.uuid(),
-  amount: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)
+  categoryId: uuidSchema,
+  amount: safeIdrAmountSchema
 });
 
 export const createTransactionBodySchema = z
   .strictObject({
     type: z.enum(['income', 'expense']),
-    walletId: z.uuid(),
-    categoryId: z.uuid(),
-    amount: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+    walletId: uuidSchema,
+    categoryId: uuidSchema,
+    amount: safeIdrAmountSchema,
     occurredDate: wibDateSchema,
     note: z.string().max(500).nullable().optional(),
     source: z.enum(['manual', 'ocr']).default('manual'),
@@ -76,9 +81,9 @@ export const createTransactionBodySchema = z
 
 export const updateTransactionBodySchema = z
   .strictObject({
-    walletId: z.uuid().optional(),
-    categoryId: z.uuid().optional(),
-    amount: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+    walletId: uuidSchema.optional(),
+    categoryId: uuidSchema.optional(),
+    amount: safeIdrAmountSchema.optional(),
     occurredDate: wibDateSchema.optional(),
     note: z.string().max(500).nullable().optional(),
     allocations: z.array(allocationItemSchema).min(1).max(50).optional()

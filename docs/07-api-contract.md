@@ -9,7 +9,7 @@
 >
 > - Every endpoint below inherits the global rules in `docs/06-api-standards.md`: `camelCase` JSON keys, unified `{ success, data, meta? }` / `{ success: false, error }` envelopes, safe integer IDR amounts, exact decimal string asset quantities, fixed `Asia/Jakarta` (WIB) dates, and live `space_memberships` checks.
 > - Space-scoped routes derive `spaceId` implicitly from the authenticated caller's active/suspended `SpaceMembership` (`INV-02`). Never pass `spaceId` in URLs or bodies.
-> - Cross-tenant or missing IDs always return `404 RESOURCE_NOT_FOUND`. `Suspended` members can access `GET` endpoints only and receive `403 MEMBER_SUSPENDED_READ_ONLY` on any write endpoint.
+> - Cross-tenant or missing IDs always return `404 RESOURCE_NOT_FOUND`. `Suspended` members can access `GET` endpoints, `POST /api/v1/space/leave`, `PATCH /api/v1/notifications/:notificationId/read`, and `POST /api/v1/notifications/read-all`; all financial and space-admin write endpoints return `403 MEMBER_SUSPENDED_READ_ONLY`.
 
 ---
 
@@ -282,7 +282,7 @@
 - **Auth:** Bearer JWT + Active `Owner`.
 - **Behavior:** Removes target non-owner Member immediately (`status = 'removed'`); if space previously had excess `Suspended` members due to downgrade, re-activates the earliest-joined suspended member(s) up to `maxMembers`.
 - **Response `200 OK`:** `{ "success": true, "data": { "deleted": true, "id": "..." } }`.
-- **Errors:** `403 OWNER_ROLE_REQUIRED`, `404 RESOURCE_NOT_FOUND`, `422 FORBIDDEN` (cannot remove self as Owner).
+- **Errors:** `403 OWNER_ROLE_REQUIRED`, `404 RESOURCE_NOT_FOUND`, `403 FORBIDDEN` (cannot remove self as Owner).
 
 ### `POST /api/v1/space/transfer-ownership`
 
@@ -296,7 +296,7 @@
 }
 ```
 
-- **Behavior:** Transfers ownership to target member (`Active` or `Suspended`). If target Member's Plan Tier is lower than current Owner's tier and `confirmDowngrade` is omitted/false, rejects with `400 DOWNGRADE_CONFIRMATION_REQUIRED` and `details: { currentTier, targetTier, walletsToBlock, membersToSuspend }`. When confirmed, new Owner becomes `Active` first, then earliest members up to `newTier.maxMembers - 1`, blocking excess additional wallets and suspending excess members (`INV-13`).
+- **Behavior:** Transfers ownership to target member (`Active` or `Suspended`). If the transfer would newly block any active additional wallet or newly suspend any active member under the target Owner's Plan Tier and `confirmDowngrade` is omitted/false, rejects with `400 DOWNGRADE_CONFIRMATION_REQUIRED` and `details: { currentTier, targetTier, walletsToBlock, membersToSuspend }`. Tier upgrades and same-tier transfers do not require `confirmDowngrade`. When confirmed, new Owner becomes `Active` first, then earliest members up to `newTier.maxMembers - 1`, blocking excess additional wallets and suspending excess members (`INV-13`).
 - **Response `200 OK`:** `{ "success": true, "data": { "newOwnerMembershipId": "...", "walletsBlocked": 0, "membersSuspended": 1 } }`.
 
 ### `POST /api/v1/space/invites`
@@ -529,7 +529,7 @@
 }
 ```
 
-- **Behavior:** `sum(percentage)` must equal exact `100` (`400 BUDGET_RULE_SUM_INVALID`). If the space has no `active` rule, this rule becomes `active` immediately (`effectiveMonth = currentWibMonth`). If an `active` rule already exists, this creates/replaces a single `scheduled` rule (`effectiveMonth = nextWibMonth`) that promotes automatically on day 1 `00:05 WIB` (`INV-08`).
+- **Behavior:** `sum(percentage)` must equal exact `100` (`400 BUDGET_RULE_SUM_INVALID`). `"Dana Sisa"` may be included as a rule line (its share plus any floor-rounding remainder both add to `"Dana Sisa"`). If the space has no `active` rule, this rule becomes `active` immediately (`effectiveMonth = currentWibMonth`). If an `active` rule already exists, this creates/replaces a single `scheduled` rule (`effectiveMonth = nextWibMonth`) that promotes automatically on day 1 `00:05 WIB` (`INV-08`).
 - **Response `201 Created`:** Created Budgeting Rule DTO.
 
 ### `DELETE /api/v1/budgeting-rules/scheduled`

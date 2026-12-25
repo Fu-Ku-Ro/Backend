@@ -9,7 +9,7 @@ import {
 import { AppDb } from '../../db';
 import { AppError } from '../../shared/errors/appError';
 import { ErrorCodes } from '../../shared/errors/errorCodes';
-import { isUniqueViolation } from '../../shared/errors/pgErrors';
+import { isUniqueViolationOn } from '../../shared/errors/pgErrors';
 import { hasValidDanaSisaNote } from '../../shared/money/idr';
 import { assertDateInOpenWibMonth, isValidWibDateString, toWibDateString } from '../../shared/time/wib';
 import { AuthUser, SpaceContext } from '../../shared/types/express';
@@ -65,9 +65,15 @@ export class AiIntakeService {
   }
 
   async ingest(spaceContext: SpaceContext, actor: AuthUser, body: AiIngestBody): Promise<AiIngestResult> {
-    const db = await this.dbProvider();
     const startedAtMs = Date.now();
     const now = new Date(startedAtMs);
+
+    // Pre-validate caller-supplied occurredDate before burning rate-limit slots or Gemini quota
+    if (body.occurredDate) {
+      assertDateInOpenWibMonth(body.occurredDate, now);
+    }
+
+    const db = await this.dbProvider();
     const modelName = getGeminiModelName();
 
     // 1. Atomically enforce 20/min + 100/day rate limits, commit idempotency pre-check, and reserve log row
@@ -190,11 +196,23 @@ export class AiIntakeService {
     const occurredDate = body.occurredDate ?? parsed.occurredDate ?? todayWib;
     const dueDate = parsed.dueDate && isValidWibDateString(parsed.dueDate) ? parsed.dueDate : null;
     const note = typeof parsed.note === 'string' ? parsed.note.trim().slice(0, 500) || null : null;
+    const isInflow = parsed.operation === 'borrow' || parsed.operation === 'loan_repayment';
 
     try {
+      if (wallet.status === 'blocked') {
+        throw new AppError(ErrorCodes.WALLET_BLOCKED, 422, 'Target wallet is blocked due to tier limits');
+      }
+      if (wallet.type === 'rdn') {
+        throw new AppError(
+          ErrorCodes.RDN_WALLET_RESTRICTED,
+          422,
+          'RDN wallets cannot be used for regular expenses or debt/loan events'
+        );
+      }
+
       assertDateInOpenWibMonth(occurredDate, now);
 
-      if (category.isSystem && !hasValidDanaSisaNote(note)) {
+      if (!isInflow && category.isSystem && !hasValidDanaSisaNote(note)) {
         throw new AppError(
           ErrorCodes.DANA_SISA_NOTE_REQUIRED,
           400,
@@ -309,10 +327,13 @@ export class AiIntakeService {
         }
       };
     } catch (err) {
-      if (isUniqueViolation(err)) {
-        const winning = body.idempotencyKey
+      const isIdemUniqueViolation = isUniqueViolationOn(err, 'uq_ai_ingestion_commit_idempotency');
+      const winning =
+        body.idempotencyKey && (isIdemUniqueViolation || err instanceof AppError)
           ? await this.repo.findCommittedIdempotencyLog(db, spaceContext.spaceId, body.idempotencyKey)
           : null;
+
+      if (isIdemUniqueViolation || winning) {
         await finalize({
           status: 'rejected',
           detectedOperation: parsed.operation,

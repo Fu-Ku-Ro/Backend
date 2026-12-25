@@ -23,6 +23,7 @@ export interface PersistedSpaceNotification {
 }
 
 const FCM_TIMEOUT_MS = 2500;
+const FCM_MAX_MULTICAST_BATCH = 500;
 const INVALID_TOKEN_ERROR_CODES = new Set([
   'messaging/registration-token-not-registered',
   'messaging/invalid-registration-token'
@@ -156,6 +157,7 @@ export async function dispatchFcmBestEffort(db: AppDb, payload: PersistedSpaceNo
 
     const tokenRows = await db
       .select({
+        userId: fcmTokens.userId,
         token: fcmTokens.token,
         notificationPreferences: users.notificationPreferences
       })
@@ -163,48 +165,67 @@ export async function dispatchFcmBestEffort(db: AppDb, payload: PersistedSpaceNo
       .innerJoin(users, eq(fcmTokens.userId, users.id))
       .where(and(inArray(fcmTokens.userId, payload.recipientUserIds), eq(users.isActive, true)));
 
-    const tokens = tokenRows
-      .filter(
-        (row) =>
-          row.notificationPreferences?.push !== false &&
-          isNotificationTypeEnabled(payload.eventType, row.notificationPreferences)
-      )
-      .map((row) => row.token);
+    const eligibleRows = tokenRows.filter(
+      (row) =>
+        row.notificationPreferences?.push !== false &&
+        isNotificationTypeEnabled(payload.eventType, row.notificationPreferences)
+    );
 
-    if (tokens.length === 0) {
+    if (eligibleRows.length === 0) {
       return;
     }
 
-    const sendPromise = messaging.sendEachForMulticast({
-      tokens,
-      notification: { title: payload.title, body: payload.message },
-      data: {
-        notificationId: payload.notificationId,
-        eventType: payload.eventType
-      }
-    });
-
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timeoutHandle = setTimeout(() => reject(new Error('FCM dispatch timeout')), FCM_TIMEOUT_MS);
-    });
-
-    const response = await Promise.race([sendPromise, timeoutPromise]);
-
     const invalidTokens: string[] = [];
-    response.responses.forEach((item, index) => {
-      if (!item.success && item.error && INVALID_TOKEN_ERROR_CODES.has(item.error.code)) {
-        invalidTokens.push(tokens[index]);
+    const deliveredUserIds = new Set<string>();
+
+    for (let start = 0; start < eligibleRows.length; start += FCM_MAX_MULTICAST_BATCH) {
+      const chunk = eligibleRows.slice(start, start + FCM_MAX_MULTICAST_BATCH);
+      const chunkTokens = chunk.map((row) => row.token);
+
+      const sendPromise = messaging.sendEachForMulticast({
+        tokens: chunkTokens,
+        notification: { title: payload.title, body: payload.message },
+        data: {
+          notificationId: payload.notificationId,
+          eventType: payload.eventType
+        }
+      });
+      void sendPromise.catch(() => undefined);
+
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => reject(new Error('FCM dispatch timeout')), FCM_TIMEOUT_MS);
+      });
+
+      const response = await Promise.race([sendPromise, timeoutPromise]);
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = undefined;
       }
-    });
+
+      response.responses.forEach((item, index) => {
+        if (item.success) {
+          deliveredUserIds.add(chunk[index].userId);
+        } else if (item.error && INVALID_TOKEN_ERROR_CODES.has(item.error.code)) {
+          invalidTokens.push(chunkTokens[index]);
+        }
+      });
+    }
 
     if (invalidTokens.length > 0) {
       await db.delete(fcmTokens).where(inArray(fcmTokens.token, invalidTokens));
     }
 
-    await db
-      .update(notificationRecipients)
-      .set({ fcmDispatchedAt: new Date() })
-      .where(eq(notificationRecipients.notificationId, payload.notificationId));
+    if (deliveredUserIds.size > 0) {
+      await db
+        .update(notificationRecipients)
+        .set({ fcmDispatchedAt: new Date() })
+        .where(
+          and(
+            eq(notificationRecipients.notificationId, payload.notificationId),
+            inArray(notificationRecipients.userId, [...deliveredUserIds])
+          )
+        );
+    }
   } catch (err) {
     logger.warn(
       {

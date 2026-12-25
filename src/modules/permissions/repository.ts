@@ -29,8 +29,13 @@ export class PermissionsRepository {
     const rows = await db
       .select({ categoryId: memberCategoryPermissions.categoryId })
       .from(memberCategoryPermissions)
+      .innerJoin(categories, eq(memberCategoryPermissions.categoryId, categories.id))
       .where(
-        and(eq(memberCategoryPermissions.spaceId, spaceId), eq(memberCategoryPermissions.membershipId, membershipId))
+        and(
+          eq(memberCategoryPermissions.spaceId, spaceId),
+          eq(memberCategoryPermissions.membershipId, membershipId),
+          eq(categories.status, 'active')
+        )
       );
     return rows.map((r) => r.categoryId);
   }

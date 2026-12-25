@@ -1,10 +1,11 @@
 import { getDb } from '../../config/db';
 import { AppDb, DbExecutor } from '../../db';
+import { SpaceGuardExecutor, SpaceGuardRepository } from '../../shared/domain/spaceGuards';
 import { AppError } from '../../shared/errors/appError';
 import { ErrorCodes } from '../../shared/errors/errorCodes';
 import { isUniqueViolation } from '../../shared/errors/pgErrors';
 import { buildPaginationMeta, PaginationMeta } from '../../shared/http/response';
-import { hasValidDanaSisaNote, shouldTriggerBudgetWarning } from '../../shared/money/idr';
+import { assertSafeIdrSum, hasValidDanaSisaNote, shouldTriggerBudgetWarning } from '../../shared/money/idr';
 import {
   dispatchFcmBestEffort,
   insertBudgetWarningNotificationInTx,
@@ -104,7 +105,7 @@ function validateUniqueAllocations(amount: number, allocations: Array<{ category
       throw new AppError(ErrorCodes.VALIDATION_ERROR, 400, 'Duplicate categoryId in income allocations');
     }
     seen.add(item.categoryId);
-    total += item.amount;
+    total = assertSafeIdrSum(total, item.amount, 'allocations');
   }
   if (total !== amount) {
     throw new AppError(
@@ -124,7 +125,8 @@ export class TransactionsService {
     private readonly repo: TransactionsRepository = new TransactionsRepository(),
     private readonly budgetingRepo: BudgetingRepository = new BudgetingRepository(),
     private readonly walletsRepo: WalletsRepository = new WalletsRepository(),
-    private readonly dbProvider: () => Promise<AppDb> = getDb
+    private readonly dbProvider: () => Promise<AppDb> = getDb,
+    private readonly spaceGuard: SpaceGuardExecutor = new SpaceGuardRepository()
   ) {}
 
   async listTransactions(
@@ -190,11 +192,18 @@ export class TransactionsService {
     try {
       result = await db.transaction(async (tx) => {
         await this.budgetingRepo.lockSpaceRow(tx, spaceContext.spaceId);
+        const liveSpace = await this.spaceGuard.verifyLiveSpaceAccess(tx, spaceContext.spaceId, actor.id, {
+          requireActive: true,
+          requireOwner: body.type === 'income'
+        });
+        await this.spaceGuard.assertMonthNotSealed(tx, spaceContext.spaceId, yearMonth);
 
         if (body.source === 'ocr' && body.ocrSubmissionKey) {
           const existingOcr = await this.repo.findByOcrKey(tx, spaceContext.spaceId, body.ocrSubmissionKey);
           if (existingOcr) {
-            throw new AppError(ErrorCodes.DUPLICATE_OCR_SUBMISSION, 409, 'OCR submission key already processed');
+            throw new AppError(ErrorCodes.DUPLICATE_OCR_SUBMISSION, 409, 'OCR submission key already processed', {
+              existingTransactionId: existingOcr.id
+            });
           }
         }
 
@@ -220,13 +229,13 @@ export class TransactionsService {
         if (mainCategory.type !== body.type) {
           throw new AppError(
             ErrorCodes.CATEGORY_TYPE_MISMATCH,
-            422,
+            400,
             `Category "${mainCategory.name}" does not match transaction type ${body.type}`
           );
         }
 
         if (body.type === 'expense') {
-          if (spaceContext.role === 'member') {
+          if (liveSpace.role === 'member') {
             const permitted = await this.repo.hasMemberCategoryPermission(
               tx,
               spaceContext.spaceId,
@@ -260,7 +269,7 @@ export class TransactionsService {
             if (allocCat.type !== 'expense') {
               throw new AppError(
                 ErrorCodes.CATEGORY_TYPE_MISMATCH,
-                422,
+                400,
                 'Income allocations must target expense categories'
               );
             }
@@ -273,8 +282,9 @@ export class TransactionsService {
 
         if (body.type === 'expense' && wallet.balance < body.amount) {
           throw new AppError(ErrorCodes.INSUFFICIENT_WALLET_BALANCE, 422, 'Insufficient wallet balance', {
-            availableBalance: wallet.balance,
-            requestedAmount: body.amount
+            walletId: wallet.id,
+            available: wallet.balance,
+            required: body.amount
           });
         }
 
@@ -303,7 +313,7 @@ export class TransactionsService {
           }
 
           const newWalletBalance = wallet.balance - body.amount;
-          const newSpent = targetBudget.spent_amount + body.amount;
+          const newSpent = assertSafeIdrSum(targetBudget.spent_amount, body.amount, 'spentAmount');
           const newRemaining = targetBudget.remaining_balance - body.amount;
           const warn =
             !mainCategory.isSystem &&
@@ -312,6 +322,7 @@ export class TransactionsService {
           await this.walletsRepo.updateWalletBalance(tx, wallet.id, newWalletBalance, now);
           await this.budgetingRepo.updateMonthlyBudgetRow(
             tx,
+            spaceContext.spaceId,
             targetBudget.id,
             {
               allocatedAmount: targetBudget.allocated_amount,
@@ -361,7 +372,7 @@ export class TransactionsService {
         }
 
         // Manual Income path
-        const newWalletBalance = wallet.balance + body.amount;
+        const newWalletBalance = assertSafeIdrSum(wallet.balance, body.amount, 'walletBalance');
         await this.walletsRepo.updateWalletBalance(tx, wallet.id, newWalletBalance, now);
 
         const created = await this.repo.insertTransaction(tx, {
@@ -397,11 +408,12 @@ export class TransactionsService {
           const targetBudget = budgetByCatId.get(alloc.categoryId)!;
           await this.budgetingRepo.updateMonthlyBudgetRow(
             tx,
+            spaceContext.spaceId,
             targetBudget.id,
             {
-              allocatedAmount: targetBudget.allocated_amount + alloc.amount,
+              allocatedAmount: assertSafeIdrSum(targetBudget.allocated_amount, alloc.amount, 'allocatedAmount'),
               spentAmount: targetBudget.spent_amount,
-              remainingBalance: targetBudget.remaining_balance + alloc.amount,
+              remainingBalance: assertSafeIdrSum(targetBudget.remaining_balance, alloc.amount, 'remainingBalance'),
               warningNotified: targetBudget.warning_notified
             },
             now
@@ -420,7 +432,15 @@ export class TransactionsService {
       });
     } catch (err) {
       if (isUniqueViolation(err) && body.source === 'ocr') {
-        throw new AppError(ErrorCodes.DUPLICATE_OCR_SUBMISSION, 409, 'OCR submission key already processed');
+        const existingOcr = body.ocrSubmissionKey
+          ? await this.repo.findByOcrKey(db, spaceContext.spaceId, body.ocrSubmissionKey)
+          : null;
+        throw new AppError(
+          ErrorCodes.DUPLICATE_OCR_SUBMISSION,
+          409,
+          'OCR submission key already processed',
+          existingOcr ? { existingTransactionId: existingOcr.id } : undefined
+        );
       }
       throw err;
     }
@@ -438,10 +458,14 @@ export class TransactionsService {
     const db = await this.dbProvider();
     const now = new Date();
     const currentWibMonth = toWibYearMonth(now);
-    let pendingNotification: PersistedSpaceNotification | null = null;
+    const pendingNotifications: PersistedSpaceNotification[] = [];
 
     const updatedDto = await db.transaction(async (tx) => {
       await this.budgetingRepo.lockSpaceRow(tx, spaceContext.spaceId);
+      const liveSpace = await this.spaceGuard.verifyLiveSpaceAccess(tx, spaceContext.spaceId, actor.id, {
+        requireActive: true
+      });
+      await this.spaceGuard.assertMonthNotSealed(tx, spaceContext.spaceId, currentWibMonth);
 
       const existing = await this.repo.findByIdInSpace(tx, spaceContext.spaceId, transactionId);
       if (!existing) {
@@ -452,7 +476,7 @@ export class TransactionsService {
         throw new AppError(ErrorCodes.PERIOD_LOCKED, 422, 'Closed monthly periods are read-only');
       }
 
-      if (spaceContext.role !== 'owner') {
+      if (liveSpace.role !== 'owner') {
         if (existing.type !== 'expense' || existing.createdBy !== actor.id) {
           throw new AppError(
             ErrorCodes.OWNER_ROLE_REQUIRED,
@@ -473,6 +497,12 @@ export class TransactionsService {
       const nextNote = body.note !== undefined ? body.note : existing.note;
 
       assertDateInOpenWibMonth(nextOccurredDate, now);
+
+      const ledgerMutated =
+        body.walletId !== undefined ||
+        body.categoryId !== undefined ||
+        body.amount !== undefined ||
+        body.allocations !== undefined;
 
       const oldAllocations =
         existing.type === 'income' ? await this.repo.listAllocationsByTransactionId(tx, existing.id) : [];
@@ -513,6 +543,7 @@ export class TransactionsService {
       );
       const catById = new Map(foundCategories.map((c) => [c.id, c]));
 
+      const oldMainCat = catById.get(existing.categoryId);
       const nextMainCat = catById.get(nextCategoryId);
       if (!nextMainCat) {
         throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Category not found');
@@ -521,11 +552,18 @@ export class TransactionsService {
         throw new AppError(ErrorCodes.CATEGORY_ARCHIVED, 422, 'Target category is archived');
       }
       if (nextMainCat.type !== existing.type) {
-        throw new AppError(ErrorCodes.CATEGORY_TYPE_MISMATCH, 422, 'Category type does not match transaction type');
+        throw new AppError(ErrorCodes.CATEGORY_TYPE_MISMATCH, 400, 'Category type does not match transaction type');
       }
 
       if (existing.type === 'expense') {
-        if (spaceContext.role === 'member') {
+        if (
+          ledgerMutated &&
+          oldMainCat?.status === 'archived' &&
+          (nextCategoryId !== existing.categoryId || nextAmount < Number(existing.amount))
+        ) {
+          throw new AppError(ErrorCodes.CATEGORY_ARCHIVED, 422, 'Cannot restore budget to an archived category');
+        }
+        if (liveSpace.role === 'member') {
           const oldPerm = await this.repo.hasMemberCategoryPermission(
             tx,
             spaceContext.spaceId,
@@ -558,7 +596,7 @@ export class TransactionsService {
             throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Allocation category not found');
           }
           if (allocCat.type !== 'expense') {
-            throw new AppError(ErrorCodes.CATEGORY_TYPE_MISMATCH, 422, 'Allocations must target expense categories');
+            throw new AppError(ErrorCodes.CATEGORY_TYPE_MISMATCH, 400, 'Allocations must target expense categories');
           }
           if (body.allocations !== undefined && allocCat.status === 'archived') {
             throw new AppError(ErrorCodes.CATEGORY_ARCHIVED, 422, `Category "${allocCat.name}" is archived`);
@@ -572,7 +610,10 @@ export class TransactionsService {
       ]);
       const walletMap = new Map(lockedWallets.map((w) => [w.id, { ...w }]));
 
-      assertOperationalWallet(walletMap.get(nextWalletId), 'RDN wallets cannot be used for regular transactions');
+      const oldWallet = walletMap.get(existing.walletId);
+      const targetWallet = walletMap.get(nextWalletId);
+      assertOperationalWallet(oldWallet, 'RDN wallets cannot be used for regular transactions');
+      assertOperationalWallet(targetWallet, 'RDN wallets cannot be used for regular transactions');
 
       const budgetCatIds =
         existing.type === 'expense'
@@ -585,102 +626,156 @@ export class TransactionsService {
         budgetCatIds
       );
       const budgetState = new Map<string, LockedMonthlyBudgetRow>(lockedBudgets.map((b) => [b.category_id, { ...b }]));
-
-      // Step 1: Reverse old transaction effect and guard non-negativity
-      const oldWallet = walletMap.get(existing.walletId);
-      if (!oldWallet) {
-        throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Original wallet not found');
-      }
-
-      const targetWallet = walletMap.get(nextWalletId)!;
-      if (existing.type === 'income') {
-        oldWallet.balance -= Number(existing.amount);
-        for (const alloc of oldAllocations) {
-          const b = budgetState.get(alloc.categoryId)!;
-          b.allocated_amount -= Number(alloc.amount);
-          b.remaining_balance -= Number(alloc.amount);
-        }
-
-        targetWallet.balance += nextAmount;
-        for (const alloc of nextAllocations) {
-          const b = budgetState.get(alloc.categoryId)!;
-          b.allocated_amount += alloc.amount;
-          b.remaining_balance += alloc.amount;
-        }
-
-        for (const w of walletMap.values()) {
-          if (w.balance < 0) {
-            throw new AppError(
-              ErrorCodes.REVERSAL_NEGATIVE_BALANCE,
-              422,
-              'Updating this income would leave wallet balance negative'
-            );
-          }
-        }
-        for (const b of budgetState.values()) {
-          if (b.allocated_amount < 0 || b.remaining_balance < 0) {
-            throw new AppError(
-              ErrorCodes.REVERSAL_NEGATIVE_BALANCE,
-              422,
-              'Updating this income would make a category budget negative'
-            );
-          }
-        }
-      } else {
-        oldWallet.balance += Number(existing.amount);
-        const oldB = budgetState.get(existing.categoryId)!;
-        const nextSpent = oldB.spent_amount - Number(existing.amount);
-        if (nextSpent < 0) {
-          throw new AppError(
-            ErrorCodes.REVERSAL_NEGATIVE_BALANCE,
-            422,
-            'Reversing this expense would make spent amount negative'
-          );
-        }
-        oldB.spent_amount = nextSpent;
-        oldB.remaining_balance += Number(existing.amount);
-
-        if (targetWallet.balance < nextAmount) {
-          throw new AppError(ErrorCodes.INSUFFICIENT_WALLET_BALANCE, 422, 'Insufficient wallet balance');
-        }
-        targetWallet.balance -= nextAmount;
-
-        const targetB = budgetState.get(nextCategoryId)!;
-        if (targetB.remaining_balance < nextAmount) {
-          throw new AppError(ErrorCodes.INSUFFICIENT_CATEGORY_BUDGET, 422, 'Insufficient monthly category budget');
-        }
-        targetB.spent_amount += nextAmount;
-        targetB.remaining_balance -= nextAmount;
-
-        if (
-          !nextMainCat.isSystem &&
-          shouldTriggerBudgetWarning(targetB.allocated_amount, targetB.spent_amount, targetB.warning_notified)
-        ) {
-          targetB.warning_notified = true;
-          pendingNotification = await insertBudgetWarningNotificationInTx(tx, {
-            spaceId: spaceContext.spaceId,
-            categoryId: nextMainCat.id,
-            categoryName: nextMainCat.name,
-            yearMonth: existing.yearMonth,
-            spentAmount: targetB.spent_amount,
-            allocatedAmount: targetB.allocated_amount
-          });
-        }
-      }
-
-      const ledgerMutated =
-        body.walletId !== undefined ||
-        body.categoryId !== undefined ||
-        body.amount !== undefined ||
-        body.allocations !== undefined;
+      const originalAllocatedByCatId = new Map(lockedBudgets.map((b) => [b.category_id, b.allocated_amount]));
 
       if (ledgerMutated) {
+        if (existing.type === 'income') {
+          const maxSafeBig = BigInt(Number.MAX_SAFE_INTEGER);
+          const walletBalBig = new Map<string, bigint>(lockedWallets.map((w) => [w.id, BigInt(w.balance)]));
+          walletBalBig.set(existing.walletId, walletBalBig.get(existing.walletId)! - BigInt(existing.amount));
+          walletBalBig.set(nextWalletId, walletBalBig.get(nextWalletId)! + BigInt(nextAmount));
+
+          for (const [wId, balBig] of walletBalBig.entries()) {
+            if (balBig < 0n) {
+              throw new AppError(
+                ErrorCodes.REVERSAL_NEGATIVE_BALANCE,
+                422,
+                'Updating this income would leave wallet balance negative'
+              );
+            }
+            if (balBig > maxSafeBig) {
+              throw new AppError(
+                ErrorCodes.VALIDATION_ERROR,
+                422,
+                `walletBalance exceeds maximum safe IDR integer (${Number.MAX_SAFE_INTEGER})`
+              );
+            }
+            walletMap.get(wId)!.balance = Number(balBig);
+          }
+
+          const allocBig = new Map<string, bigint>(
+            lockedBudgets.map((b) => [b.category_id, BigInt(b.allocated_amount)])
+          );
+          const remBig = new Map<string, bigint>(
+            lockedBudgets.map((b) => [b.category_id, BigInt(b.remaining_balance)])
+          );
+          for (const alloc of oldAllocations) {
+            allocBig.set(alloc.categoryId, allocBig.get(alloc.categoryId)! - BigInt(alloc.amount));
+            remBig.set(alloc.categoryId, remBig.get(alloc.categoryId)! - BigInt(alloc.amount));
+          }
+          for (const alloc of nextAllocations) {
+            allocBig.set(alloc.categoryId, allocBig.get(alloc.categoryId)! + BigInt(alloc.amount));
+            remBig.set(alloc.categoryId, remBig.get(alloc.categoryId)! + BigInt(alloc.amount));
+          }
+
+          for (const b of budgetState.values()) {
+            const nextAlloc = allocBig.get(b.category_id)!;
+            const nextRem = remBig.get(b.category_id)!;
+            if (nextAlloc < 0n || nextRem < 0n) {
+              throw new AppError(
+                ErrorCodes.REVERSAL_NEGATIVE_BALANCE,
+                422,
+                'Updating this income would make a category budget negative'
+              );
+            }
+            if (nextAlloc > maxSafeBig) {
+              throw new AppError(
+                ErrorCodes.VALIDATION_ERROR,
+                422,
+                `allocatedAmount exceeds maximum safe IDR integer (${Number.MAX_SAFE_INTEGER})`
+              );
+            }
+            if (nextRem > maxSafeBig) {
+              throw new AppError(
+                ErrorCodes.VALIDATION_ERROR,
+                422,
+                `remainingBalance exceeds maximum safe IDR integer (${Number.MAX_SAFE_INTEGER})`
+              );
+            }
+            b.allocated_amount = Number(nextAlloc);
+            b.remaining_balance = Number(nextRem);
+          }
+
+          // Check >= 80% warning on any non-system category whose allocated budget decreased
+          for (const b of budgetState.values()) {
+            const origAlloc = originalAllocatedByCatId.get(b.category_id) ?? b.allocated_amount;
+            const cat = catById.get(b.category_id);
+            if (
+              b.allocated_amount < origAlloc &&
+              cat &&
+              !cat.isSystem &&
+              shouldTriggerBudgetWarning(b.allocated_amount, b.spent_amount, b.warning_notified)
+            ) {
+              b.warning_notified = true;
+              const notif = await insertBudgetWarningNotificationInTx(tx, {
+                spaceId: spaceContext.spaceId,
+                categoryId: cat.id,
+                categoryName: cat.name,
+                yearMonth: existing.yearMonth,
+                spentAmount: b.spent_amount,
+                allocatedAmount: b.allocated_amount
+              });
+              if (notif) pendingNotifications.push(notif);
+            }
+          }
+        } else {
+          oldWallet.balance = assertSafeIdrSum(oldWallet.balance, Number(existing.amount), 'walletBalance');
+          const oldB = budgetState.get(existing.categoryId)!;
+          const nextSpent = oldB.spent_amount - Number(existing.amount);
+          if (nextSpent < 0) {
+            throw new AppError(
+              ErrorCodes.REVERSAL_NEGATIVE_BALANCE,
+              422,
+              'Reversing this expense would make spent amount negative'
+            );
+          }
+          oldB.spent_amount = nextSpent;
+          oldB.remaining_balance = assertSafeIdrSum(
+            oldB.remaining_balance,
+            Number(existing.amount),
+            'remainingBalance'
+          );
+
+          if (targetWallet.balance < nextAmount) {
+            throw new AppError(ErrorCodes.INSUFFICIENT_WALLET_BALANCE, 422, 'Insufficient wallet balance', {
+              walletId: targetWallet.id,
+              available: targetWallet.balance,
+              required: nextAmount
+            });
+          }
+          targetWallet.balance -= nextAmount;
+
+          const targetB = budgetState.get(nextCategoryId)!;
+          if (targetB.remaining_balance < nextAmount) {
+            throw new AppError(ErrorCodes.INSUFFICIENT_CATEGORY_BUDGET, 422, 'Insufficient monthly category budget');
+          }
+          targetB.spent_amount = assertSafeIdrSum(targetB.spent_amount, nextAmount, 'spentAmount');
+          targetB.remaining_balance -= nextAmount;
+
+          if (
+            !nextMainCat.isSystem &&
+            shouldTriggerBudgetWarning(targetB.allocated_amount, targetB.spent_amount, targetB.warning_notified)
+          ) {
+            targetB.warning_notified = true;
+            const notif = await insertBudgetWarningNotificationInTx(tx, {
+              spaceId: spaceContext.spaceId,
+              categoryId: nextMainCat.id,
+              categoryName: nextMainCat.name,
+              yearMonth: existing.yearMonth,
+              spentAmount: targetB.spent_amount,
+              allocatedAmount: targetB.allocated_amount
+            });
+            if (notif) pendingNotifications.push(notif);
+          }
+        }
+
         for (const w of walletMap.values()) {
           await this.walletsRepo.updateWalletBalance(tx, w.id, w.balance, now);
         }
         for (const b of budgetState.values()) {
           await this.budgetingRepo.updateMonthlyBudgetRow(
             tx,
+            spaceContext.spaceId,
             b.id,
             {
               allocatedAmount: b.allocated_amount,
@@ -693,7 +788,7 @@ export class TransactionsService {
         }
       }
 
-      const updated = await this.repo.updateTransaction(tx, existing.id, {
+      const updated = await this.repo.updateTransaction(tx, spaceContext.spaceId, existing.id, {
         walletId: nextWalletId,
         categoryId: nextCategoryId,
         amount: nextAmount,
@@ -706,7 +801,7 @@ export class TransactionsService {
       });
 
       if (existing.type === 'income' && body.allocations !== undefined) {
-        await this.repo.deleteAllocationsByTransactionId(tx, existing.id);
+        await this.repo.deleteAllocationsByTransactionId(tx, spaceContext.spaceId, existing.id);
         await this.repo.insertAllocations(
           tx,
           nextAllocations.map((a) => ({
@@ -734,7 +829,9 @@ export class TransactionsService {
       });
     });
 
-    await dispatchFcmBestEffort(db, pendingNotification);
+    for (const notif of pendingNotifications) {
+      await dispatchFcmBestEffort(db, notif);
+    }
     return updatedDto;
   }
 
@@ -746,9 +843,14 @@ export class TransactionsService {
     const db = await this.dbProvider();
     const now = new Date();
     const currentWibMonth = toWibYearMonth(now);
+    const pendingNotifications: PersistedSpaceNotification[] = [];
 
-    return db.transaction(async (tx) => {
+    const deletedResult = await db.transaction(async (tx) => {
       await this.budgetingRepo.lockSpaceRow(tx, spaceContext.spaceId);
+      const liveSpace = await this.spaceGuard.verifyLiveSpaceAccess(tx, spaceContext.spaceId, actor.id, {
+        requireActive: true
+      });
+      await this.spaceGuard.assertMonthNotSealed(tx, spaceContext.spaceId, currentWibMonth);
 
       const existing = await this.repo.findByIdInSpace(tx, spaceContext.spaceId, transactionId);
       if (!existing) {
@@ -759,7 +861,7 @@ export class TransactionsService {
         throw new AppError(ErrorCodes.PERIOD_LOCKED, 422, 'Closed monthly periods are read-only');
       }
 
-      if (spaceContext.role !== 'owner') {
+      if (liveSpace.role !== 'owner') {
         if (existing.type !== 'expense' || existing.createdBy !== actor.id) {
           throw new AppError(
             ErrorCodes.OWNER_ROLE_REQUIRED,
@@ -787,9 +889,7 @@ export class TransactionsService {
 
       const lockedWallets = await this.walletsRepo.lockWalletsInOrder(tx, spaceContext.spaceId, [existing.walletId]);
       const wallet = lockedWallets[0];
-      if (!wallet) {
-        throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Wallet not found');
-      }
+      assertOperationalWallet(wallet, 'RDN wallets cannot be used for regular transactions');
 
       const budgetCatIds = existing.type === 'income' ? oldAllocations.map((a) => a.categoryId) : [existing.categoryId];
       const lockedBudgets = await this.budgetingRepo.ensureAndLockMonthlyBudgets(
@@ -798,7 +898,7 @@ export class TransactionsService {
         existing.yearMonth,
         budgetCatIds
       );
-      const budgetByCatId = new Map(lockedBudgets.map((b) => [b.category_id, b]));
+      const budgetByCatId = new Map(lockedBudgets.map((b) => [b.category_id, { ...b }]));
 
       if (existing.type === 'income') {
         const nextWalletBal = wallet.balance - Number(existing.amount);
@@ -809,9 +909,17 @@ export class TransactionsService {
             'Reversing this income would make wallet balance negative'
           );
         }
+
+        // Aggregate multiple allocation rows per categoryId (e.g. "Dana Sisa" rule line + rounding remainder)
+        const totalDeductionByCat = new Map<string, number>();
         for (const alloc of oldAllocations) {
-          const b = budgetByCatId.get(alloc.categoryId)!;
-          if (b.allocated_amount - Number(alloc.amount) < 0 || b.remaining_balance - Number(alloc.amount) < 0) {
+          const prevTotal = totalDeductionByCat.get(alloc.categoryId) ?? 0;
+          totalDeductionByCat.set(alloc.categoryId, assertSafeIdrSum(prevTotal, Number(alloc.amount), 'allocations'));
+        }
+
+        for (const [catId, deductAmt] of totalDeductionByCat.entries()) {
+          const b = budgetByCatId.get(catId)!;
+          if (b.allocated_amount - deductAmt < 0 || b.remaining_balance - deductAmt < 0) {
             throw new AppError(
               ErrorCodes.REVERSAL_NEGATIVE_BALANCE,
               422,
@@ -820,22 +928,54 @@ export class TransactionsService {
           }
         }
 
+        const catRows = await this.budgetingRepo.findCategoriesByIdsInSpace(tx, spaceContext.spaceId, [
+          ...totalDeductionByCat.keys()
+        ]);
+        const catById = new Map(catRows.map((c) => [c.id, c]));
+
         await this.walletsRepo.updateWalletBalance(tx, wallet.id, nextWalletBal, now);
-        for (const alloc of oldAllocations) {
-          const b = budgetByCatId.get(alloc.categoryId)!;
+        for (const [catId, deductAmt] of totalDeductionByCat.entries()) {
+          const b = budgetByCatId.get(catId)!;
+          const nextAllocated = b.allocated_amount - deductAmt;
+          const nextRemaining = b.remaining_balance - deductAmt;
+          const cat = catById.get(catId);
+          const warn =
+            Boolean(cat && !cat.isSystem) &&
+            shouldTriggerBudgetWarning(nextAllocated, b.spent_amount, b.warning_notified);
+
           await this.budgetingRepo.updateMonthlyBudgetRow(
             tx,
+            spaceContext.spaceId,
             b.id,
             {
-              allocatedAmount: b.allocated_amount - Number(alloc.amount),
+              allocatedAmount: nextAllocated,
               spentAmount: b.spent_amount,
-              remainingBalance: b.remaining_balance - Number(alloc.amount),
-              warningNotified: b.warning_notified
+              remainingBalance: nextRemaining,
+              warningNotified: b.warning_notified || warn
             },
             now
           );
+
+          if (warn && cat) {
+            const notif = await insertBudgetWarningNotificationInTx(tx, {
+              spaceId: spaceContext.spaceId,
+              categoryId: cat.id,
+              categoryName: cat.name,
+              yearMonth: existing.yearMonth,
+              spentAmount: b.spent_amount,
+              allocatedAmount: nextAllocated
+            });
+            if (notif) pendingNotifications.push(notif);
+          }
         }
       } else {
+        const [expenseCat] = await this.budgetingRepo.findCategoriesByIdsInSpace(tx, spaceContext.spaceId, [
+          existing.categoryId
+        ]);
+        if (expenseCat?.status === 'archived') {
+          throw new AppError(ErrorCodes.CATEGORY_ARCHIVED, 422, 'Cannot restore budget to an archived category');
+        }
+
         const b = budgetByCatId.get(existing.categoryId)!;
         const nextSpent = b.spent_amount - Number(existing.amount);
         if (nextSpent < 0) {
@@ -845,22 +985,33 @@ export class TransactionsService {
             'Reversing this expense would make category spend negative'
           );
         }
-        await this.walletsRepo.updateWalletBalance(tx, wallet.id, wallet.balance + Number(existing.amount), now);
+        await this.walletsRepo.updateWalletBalance(
+          tx,
+          wallet.id,
+          assertSafeIdrSum(wallet.balance, Number(existing.amount), 'walletBalance'),
+          now
+        );
         await this.budgetingRepo.updateMonthlyBudgetRow(
           tx,
+          spaceContext.spaceId,
           b.id,
           {
             allocatedAmount: b.allocated_amount,
             spentAmount: nextSpent,
-            remainingBalance: b.remaining_balance + Number(existing.amount),
+            remainingBalance: assertSafeIdrSum(b.remaining_balance, Number(existing.amount), 'remainingBalance'),
             warningNotified: b.warning_notified
           },
           now
         );
       }
 
-      await this.repo.softDeleteTransaction(tx, existing.id, actor.id, now);
+      await this.repo.softDeleteTransaction(tx, spaceContext.spaceId, existing.id, actor.id, now);
       return { deleted: true as const, id: existing.id };
     });
+
+    for (const notif of pendingNotifications) {
+      await dispatchFcmBestEffort(db, notif);
+    }
+    return deletedResult;
   }
 }

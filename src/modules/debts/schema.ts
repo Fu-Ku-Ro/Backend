@@ -1,10 +1,10 @@
 import { z } from 'zod';
-import { wibDateSchema } from '../../shared/http/validation';
+import { safeIdrAmountSchema, safePageSchema, uuidSchema, wibDateSchema } from '../../shared/http/validation';
 
 const YEAR_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
 export const partyIdParamsSchema = z.strictObject({
-  partyId: z.uuid()
+  partyId: uuidSchema
 });
 
 export const createDebtPartyBodySchema = z.strictObject({
@@ -29,19 +29,19 @@ export const listPartyContractsQuerySchema = z.strictObject({
 });
 
 export const listDebtEventsQuerySchema = z.strictObject({
-  page: z.coerce.number().int().min(1).default(1),
+  page: safePageSchema,
   limit: z.coerce.number().int().min(1).max(100).default(20),
-  partyId: z.uuid().optional(),
+  partyId: uuidSchema.optional(),
   kind: z.enum(['borrow', 'debt_repayment', 'lend', 'loan_repayment']).optional(),
   yearMonth: z.string().regex(YEAR_MONTH_RE, 'yearMonth must be YYYY-MM').optional()
 });
 
 export const createDebtEventBodySchema = z.strictObject({
-  partyId: z.uuid(),
+  partyId: uuidSchema,
   kind: z.enum(['borrow', 'debt_repayment', 'lend', 'loan_repayment']),
-  walletId: z.uuid(),
-  expenseCategoryId: z.uuid(),
-  amount: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  walletId: uuidSchema,
+  expenseCategoryId: uuidSchema,
+  amount: safeIdrAmountSchema,
   occurredDate: wibDateSchema,
   dueDate: wibDateSchema.nullable().optional(),
   note: z.string().max(500).nullable().optional()

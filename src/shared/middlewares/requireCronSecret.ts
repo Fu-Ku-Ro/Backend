@@ -22,10 +22,10 @@ export function requireCronSecret(secretProvider: CronSecretProvider = defaultSe
     }
 
     const expected = secretProvider();
-    const providedBuf = Buffer.from(provided, 'utf8');
-    const expectedBuf = Buffer.from(expected, 'utf8');
+    const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
+    const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
 
-    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    if (!crypto.timingSafeEqual(providedDigest, expectedDigest)) {
       next(new AppError(ErrorCodes.INVALID_CRON_SECRET, 401, 'Missing or invalid cron secret'));
       return;
     }

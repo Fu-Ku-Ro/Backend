@@ -55,10 +55,10 @@ export class InternalJobsRepository {
       .where(eq(jobExecutionLogs.id, logId));
   }
 
-  async listSpacesBatch(db: DbExecutor, cursorSpaceId: string | undefined, batchSize: number) {
+  async listSpacesBatch(db: DbExecutor, cursorSpaceId: string | null | undefined, batchSize: number) {
     const conditions = cursorSpaceId ? [gt(sharedSpaces.id, cursorSpaceId)] : [];
     const rows = await db
-      .select({ id: sharedSpaces.id })
+      .select({ id: sharedSpaces.id, createdAt: sharedSpaces.createdAt })
       .from(sharedSpaces)
       .where(conditions.length > 0 ? and(...conditions) : undefined)
       .orderBy(asc(sharedSpaces.id))
@@ -74,7 +74,7 @@ export class InternalJobsRepository {
   async hasCompletedSpaceJob(
     tx: DbExecutor,
     spaceId: string,
-    jobType: 'month_end_reset' | 'daily_rule_income' | 'daily_due_debt_reminder',
+    jobType: 'month_end_reset' | 'daily_due_debt_reminder',
     periodKey: string
   ): Promise<boolean> {
     const [row] = await tx
@@ -94,7 +94,7 @@ export class InternalJobsRepository {
   async markSpaceJobCompleted(
     tx: DbExecutor,
     spaceId: string,
-    jobType: 'month_end_reset' | 'daily_rule_income' | 'daily_due_debt_reminder',
+    jobType: 'month_end_reset' | 'daily_due_debt_reminder',
     periodKey: string
   ): Promise<void> {
     await tx
@@ -108,17 +108,25 @@ export class InternalJobsRepository {
   }
 
   async listMonthlyBudgetsForReset(tx: DbExecutor, spaceId: string, yearMonth: string) {
-    return tx
-      .select({
-        id: monthlyCategoryBudgets.id,
-        categoryId: monthlyCategoryBudgets.categoryId,
-        isSystem: categories.isSystem,
-        remainingBalance: monthlyCategoryBudgets.remainingBalance
-      })
-      .from(monthlyCategoryBudgets)
-      .innerJoin(categories, eq(monthlyCategoryBudgets.categoryId, categories.id))
-      .where(and(eq(monthlyCategoryBudgets.spaceId, spaceId), eq(monthlyCategoryBudgets.yearMonth, yearMonth)))
-      .orderBy(asc(monthlyCategoryBudgets.categoryId));
+    const rows = await tx.execute<{
+      id: string;
+      category_id: string;
+      is_system: boolean;
+      remaining_balance: number;
+    }>(
+      sql`SELECT mcb.id, mcb.category_id, c.is_system, mcb.remaining_balance
+          FROM ${monthlyCategoryBudgets} mcb
+          INNER JOIN ${categories} c ON c.id = mcb.category_id
+          WHERE mcb.space_id = ${spaceId} AND mcb.year_month = ${yearMonth}
+          ORDER BY mcb.category_id ASC
+          FOR UPDATE OF mcb`
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      categoryId: row.category_id,
+      isSystem: Boolean(row.is_system),
+      remainingBalance: Number(row.remaining_balance)
+    }));
   }
 
   async zeroRegularRemainingBudgetsBulk(

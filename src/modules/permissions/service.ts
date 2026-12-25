@@ -1,5 +1,6 @@
 import { getDb } from '../../config/db';
 import { AppDb } from '../../db';
+import { SpaceGuardExecutor, SpaceGuardRepository } from '../../shared/domain/spaceGuards';
 import { AppError } from '../../shared/errors/appError';
 import { ErrorCodes } from '../../shared/errors/errorCodes';
 import { AuthUser, SpaceContext } from '../../shared/types/express';
@@ -9,7 +10,8 @@ import { ReplacePermissionsBody } from './schema';
 export class PermissionsService {
   constructor(
     private readonly repo: PermissionsRepository = new PermissionsRepository(),
-    private readonly dbProvider: () => Promise<AppDb> = getDb
+    private readonly dbProvider: () => Promise<AppDb> = getDb,
+    private readonly spaceGuard: SpaceGuardExecutor = new SpaceGuardRepository()
   ) {}
 
   async getMemberPermissions(
@@ -42,6 +44,10 @@ export class PermissionsService {
 
     await db.transaction(async (tx) => {
       await this.repo.lockSpaceRow(tx, space.spaceId);
+      await this.spaceGuard.verifyLiveSpaceAccess(tx, space.spaceId, actor.id, {
+        requireOwner: true,
+        requireActive: true
+      });
       const target = await this.repo.findMembershipInSpace(tx, space.spaceId, membershipId);
       if (!target) {
         throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Member not found');

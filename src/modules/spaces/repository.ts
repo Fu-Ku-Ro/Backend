@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, gt, inArray, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gt, inArray, sql } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { PlanTier } from '../../config/tiers';
 import {
   categories,
@@ -15,20 +16,25 @@ import {
 import { SpaceContext } from '../../shared/types/express';
 
 export async function loadLiveSpaceContextFromDb(db: DbExecutor, userId: string): Promise<SpaceContext | null> {
+  const ownerUser = alias(users, 'owner_user');
+  const memberUser = alias(users, 'member_user');
+
   const [row] = await db
     .select({
       spaceId: sharedSpaces.id,
       role: spaceMemberships.role,
       status: spaceMemberships.status,
-      ownerTier: users.planTier
+      ownerTier: ownerUser.planTier,
+      memberIsActive: memberUser.isActive
     })
     .from(spaceMemberships)
     .innerJoin(sharedSpaces, eq(sharedSpaces.id, spaceMemberships.spaceId))
-    .innerJoin(users, eq(users.id, sharedSpaces.ownerUserId))
+    .innerJoin(ownerUser, eq(ownerUser.id, sharedSpaces.ownerUserId))
+    .innerJoin(memberUser, eq(memberUser.id, spaceMemberships.userId))
     .where(and(eq(spaceMemberships.userId, userId), inArray(spaceMemberships.status, ['active', 'suspended'])))
     .limit(1);
 
-  if (!row) {
+  if (!row || !row.memberIsActive) {
     return null;
   }
 
@@ -148,7 +154,7 @@ export class SpacesRepository {
       .orderBy(asc(wallets.createdAt), asc(wallets.id));
   }
 
-  async listSpaceMembershipsDetailed(db: DbExecutor, spaceId: string) {
+  async listSpaceMembershipsCore(db: DbExecutor, spaceId: string) {
     const members = await db
       .select({
         membershipId: spaceMemberships.id,
@@ -165,13 +171,29 @@ export class SpacesRepository {
       .where(and(eq(spaceMemberships.spaceId, spaceId), inArray(spaceMemberships.status, ['active', 'suspended'])))
       .orderBy(asc(spaceMemberships.joinedAt), asc(spaceMemberships.id));
 
+    return members.map((m) => ({
+      membershipId: m.membershipId,
+      userId: m.userId,
+      displayName: m.displayName,
+      email: m.email,
+      planTier: m.planTier as PlanTier,
+      role: m.role as 'owner' | 'member',
+      status: m.status as 'active' | 'suspended',
+      joinedAt: m.joinedAt
+    }));
+  }
+
+  async listSpaceMembershipsDetailed(db: DbExecutor, spaceId: string) {
+    const members = await this.listSpaceMembershipsCore(db, spaceId);
+
     const perms = await db
       .select({
         membershipId: memberCategoryPermissions.membershipId,
         categoryId: memberCategoryPermissions.categoryId
       })
       .from(memberCategoryPermissions)
-      .where(eq(memberCategoryPermissions.spaceId, spaceId));
+      .innerJoin(categories, eq(memberCategoryPermissions.categoryId, categories.id))
+      .where(and(eq(memberCategoryPermissions.spaceId, spaceId), eq(categories.status, 'active')));
 
     const permMap = new Map<string, string[]>();
     for (const p of perms) {
@@ -181,21 +203,14 @@ export class SpacesRepository {
     }
 
     return members.map((m) => ({
-      membershipId: m.membershipId,
-      userId: m.userId,
-      displayName: m.displayName,
-      email: m.email,
-      planTier: m.planTier as PlanTier,
-      role: m.role as 'owner' | 'member',
-      status: m.status as 'active' | 'suspended',
-      joinedAt: m.joinedAt,
+      ...m,
       grantedCategoryIds: permMap.get(m.membershipId) ?? []
     }));
   }
 
   async countRecentFailedInviteAttempts(db: DbExecutor, userId: string, since: Date): Promise<number> {
-    const rows = await db
-      .select({ id: inviteCodeAttempts.id })
+    const [row] = await db
+      .select({ total: count() })
       .from(inviteCodeAttempts)
       .where(
         and(
@@ -204,7 +219,7 @@ export class SpacesRepository {
           gt(inviteCodeAttempts.attemptedAt, since)
         )
       );
-    return rows.length;
+    return Number(row?.total ?? 0);
   }
 
   async logInviteAttempt(db: DbExecutor, userId: string, succeeded: boolean): Promise<void> {
@@ -216,13 +231,31 @@ export class SpacesRepository {
     return row ?? null;
   }
 
-  async claimInviteAtomically(tx: DbExecutor, inviteId: string, usedBy: string): Promise<boolean> {
+  async findInviteById(db: DbExecutor, inviteId: string) {
+    const [row] = await db.select().from(inviteCodes).where(eq(inviteCodes.id, inviteId)).limit(1);
+    return row ?? null;
+  }
+
+  async claimInviteAtomically(
+    tx: DbExecutor,
+    inviteId: string,
+    usedBy: string,
+    now: Date = new Date()
+  ): Promise<boolean> {
     const updated = await tx
       .update(inviteCodes)
-      .set({ status: 'used', usedBy, usedAt: new Date(), updatedAt: new Date() })
-      .where(and(eq(inviteCodes.id, inviteId), eq(inviteCodes.status, 'active')))
+      .set({ status: 'used', usedBy, usedAt: now, updatedAt: now })
+      .where(and(eq(inviteCodes.id, inviteId), eq(inviteCodes.status, 'active'), gt(inviteCodes.expiresAt, now)))
       .returning({ id: inviteCodes.id });
     return updated.length > 0;
+  }
+
+  async deleteMemberPermissions(tx: DbExecutor, spaceId: string, membershipId: string): Promise<void> {
+    await tx
+      .delete(memberCategoryPermissions)
+      .where(
+        and(eq(memberCategoryPermissions.spaceId, spaceId), eq(memberCategoryPermissions.membershipId, membershipId))
+      );
   }
 
   async createMemberMembership(tx: DbExecutor, spaceId: string, userId: string) {
@@ -239,11 +272,7 @@ export class SpacesRepository {
       .set({ status: 'removed', removedAt: new Date(), updatedAt: new Date() })
       .where(and(eq(spaceMemberships.id, membershipId), eq(spaceMemberships.spaceId, spaceId)));
 
-    await tx
-      .delete(memberCategoryPermissions)
-      .where(
-        and(eq(memberCategoryPermissions.spaceId, spaceId), eq(memberCategoryPermissions.membershipId, membershipId))
-      );
+    await this.deleteMemberPermissions(tx, spaceId, membershipId);
   }
 
   async applyMembershipTierUpdate(
@@ -272,13 +301,23 @@ export class SpacesRepository {
   }
 
   async countActiveInvites(db: DbExecutor, spaceId: string): Promise<number> {
-    const rows = await db
-      .select({ id: inviteCodes.id })
+    const [row] = await db
+      .select({ total: count() })
       .from(inviteCodes)
       .where(
         and(eq(inviteCodes.spaceId, spaceId), eq(inviteCodes.status, 'active'), gt(inviteCodes.expiresAt, new Date()))
       );
-    return rows.length;
+    return Number(row?.total ?? 0);
+  }
+
+  async findLatestInviteCreatedAt(db: DbExecutor, spaceId: string): Promise<Date | null> {
+    const [row] = await db
+      .select({ createdAt: inviteCodes.createdAt })
+      .from(inviteCodes)
+      .where(eq(inviteCodes.spaceId, spaceId))
+      .orderBy(desc(inviteCodes.createdAt))
+      .limit(1);
+    return row?.createdAt ?? null;
   }
 
   async createInviteCode(
@@ -308,7 +347,8 @@ export class SpacesRepository {
       })
       .from(inviteCodes)
       .where(eq(inviteCodes.spaceId, spaceId))
-      .orderBy(desc(inviteCodes.createdAt));
+      .orderBy(desc(inviteCodes.createdAt))
+      .limit(100);
   }
 
   async revokeInvite(db: DbExecutor, spaceId: string, inviteId: string): Promise<boolean> {

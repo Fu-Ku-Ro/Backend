@@ -1,0 +1,15 @@
+meta {
+  name: Mark Notification Read
+  type: http
+  seq: 3
+}
+
+patch {
+  url: {{baseUrl}}/api/v1/notifications/00000000-0000-4000-8000-000000000001/read
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}

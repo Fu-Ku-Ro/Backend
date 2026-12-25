@@ -38,7 +38,7 @@ export class BudgetingController {
 
   cancelScheduledRule = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.cancelScheduledRule(req.spaceContext!);
+      const result = await this.service.cancelScheduledRule(req.spaceContext!, req.user!);
       sendSuccess(res, result);
       return;
     } catch (err) {

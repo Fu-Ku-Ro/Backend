@@ -18,7 +18,7 @@ export class WalletsController {
 
   createWallet = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.createWallet(req.spaceContext!, req.body);
+      const result = await this.service.createWallet(req.spaceContext!, req.user!, req.body);
       sendCreated(res, result);
       return;
     } catch (err) {
@@ -28,7 +28,12 @@ export class WalletsController {
 
   updateWallet = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.updateWallet(req.spaceContext!, String(req.params.walletId), req.body);
+      const result = await this.service.updateWallet(
+        req.spaceContext!,
+        req.user!,
+        String(req.params.walletId),
+        req.body
+      );
       sendSuccess(res, result);
       return;
     } catch (err) {
@@ -38,7 +43,7 @@ export class WalletsController {
 
   archiveWallet = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.archiveWallet(req.spaceContext!, String(req.params.walletId));
+      const result = await this.service.archiveWallet(req.spaceContext!, req.user!, String(req.params.walletId));
       sendSuccess(res, result);
       return;
     } catch (err) {

@@ -47,9 +47,6 @@ export const spaceMemberships = pgTable(
     uniqueIndex('uq_space_memberships_active_pair')
       .on(table.spaceId, table.userId)
       .where(sql`${table.status} IN ('active', 'suspended')`),
-    index('idx_space_memberships_live_lookup')
-      .on(table.userId, table.spaceId)
-      .where(sql`${table.status} IN ('active', 'suspended')`),
     index('idx_space_memberships_space_joined').on(table.spaceId, table.status, table.joinedAt.asc()),
     check('chk_space_memberships_role', sql`${table.role} IN ('owner', 'member')`),
     check('chk_space_memberships_status', sql`${table.status} IN ('active', 'suspended', 'removed')`),

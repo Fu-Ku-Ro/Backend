@@ -170,7 +170,6 @@ export const monthlyCategoryBudgets = pgTable(
   (table) => [
     unique('uq_monthly_category_budgets_key').on(table.spaceId, table.yearMonth, table.categoryId),
     index('idx_monthly_budgets_category').on(table.categoryId),
-    index('idx_monthly_budgets_space_month').on(table.spaceId, table.yearMonth),
     check('chk_mcb_year_month_fmt', sql`${table.yearMonth} ~ '^\\d{4}-(0[1-9]|1[0-2])$'`),
     check('chk_mcb_opening_non_neg', sql`${table.openingBalance} >= 0`),
     check('chk_mcb_allocated_non_neg', sql`${table.allocatedAmount} >= 0`),

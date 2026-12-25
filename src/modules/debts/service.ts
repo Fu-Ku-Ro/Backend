@@ -1,10 +1,16 @@
 import { getDb } from '../../config/db';
 import { AppDb, DbExecutor } from '../../db';
+import { SpaceGuardExecutor, SpaceGuardRepository } from '../../shared/domain/spaceGuards';
 import { AppError } from '../../shared/errors/appError';
 import { ErrorCodes } from '../../shared/errors/errorCodes';
 import { isUniqueViolation } from '../../shared/errors/pgErrors';
 import { buildPaginationMeta, PaginationMeta } from '../../shared/http/response';
-import { computeFifoAllocations, hasValidDanaSisaNote, shouldTriggerBudgetWarning } from '../../shared/money/idr';
+import {
+  assertSafeIdrSum,
+  computeFifoAllocations,
+  hasValidDanaSisaNote,
+  shouldTriggerBudgetWarning
+} from '../../shared/money/idr';
 import {
   dispatchFcmBestEffort,
   insertBudgetWarningNotificationInTx,
@@ -92,78 +98,44 @@ export class DebtsService {
     private readonly walletsRepo: WalletsRepository = new WalletsRepository(),
     private readonly budgetingRepo: BudgetingRepository = new BudgetingRepository(),
     private readonly txRepo: TransactionsRepository = new TransactionsRepository(),
-    private readonly dbProvider: () => Promise<AppDb> = getDb
+    private readonly dbProvider: () => Promise<AppDb> = getDb,
+    private readonly spaceGuard: SpaceGuardExecutor = new SpaceGuardRepository()
   ) {}
 
   async listParties(spaceContext: SpaceContext): Promise<DebtPartyDto[]> {
     const db = await this.dbProvider();
     const todayWib = toWibDateString();
-    const { parties, activeContracts } = await this.repo.listPartiesWithActiveContracts(db, spaceContext.spaceId);
+    const rows = await this.repo.listPartiesWithStats(db, spaceContext.spaceId, todayWib);
 
-    const statsMap = new Map<
-      string,
-      {
-        totalDebtRemaining: number;
-        totalLoanRemaining: number;
-        activeDebtCount: number;
-        activeLoanCount: number;
-        overdueCount: number;
-      }
-    >();
-
-    for (const c of activeContracts) {
-      const current = statsMap.get(c.partyId) ?? {
-        totalDebtRemaining: 0,
-        totalLoanRemaining: 0,
-        activeDebtCount: 0,
-        activeLoanCount: 0,
-        overdueCount: 0
-      };
-      const rem = Number(c.remainingBalance);
-      if (c.direction === 'debt') {
-        current.totalDebtRemaining += rem;
-        current.activeDebtCount += 1;
-      } else {
-        current.totalLoanRemaining += rem;
-        current.activeLoanCount += 1;
-      }
-      if (isOverdueWib('active', c.dueDate, todayWib)) {
-        current.overdueCount += 1;
-      }
-      statsMap.set(c.partyId, current);
-    }
-
-    return parties.map((party) => {
-      const stats = statsMap.get(party.id) ?? {
-        totalDebtRemaining: 0,
-        totalLoanRemaining: 0,
-        activeDebtCount: 0,
-        activeLoanCount: 0,
-        overdueCount: 0
-      };
-      return {
-        ...toPartyDto(party),
-        ...stats
-      };
-    });
+    return rows.map((row) => ({
+      ...toPartyDto(row),
+      totalDebtRemaining: Number(row.totalDebtRemaining),
+      totalLoanRemaining: Number(row.totalLoanRemaining),
+      activeDebtCount: Number(row.activeDebtCount),
+      activeLoanCount: Number(row.activeLoanCount),
+      overdueCount: Number(row.overdueCount)
+    }));
   }
 
   async createParty(spaceContext: SpaceContext, actor: AuthUser, body: CreateDebtPartyBody): Promise<DebtPartyDto> {
     const db = await this.dbProvider();
-    if (spaceContext.role === 'member') {
-      const hasPerm = await this.repo.hasAnyMemberExpensePermission(db, spaceContext.spaceId, actor.id);
-      if (!hasPerm) {
-        throw new AppError(
-          ErrorCodes.CATEGORY_PERMISSION_DENIED,
-          403,
-          'Member must have at least one granted expense category to register a counterparty'
-        );
-      }
-    }
 
     try {
       const created = await db.transaction(async (tx) => {
         await this.budgetingRepo.lockSpaceRow(tx, spaceContext.spaceId);
+        const liveSpace = await this.spaceGuard.verifyLiveSpaceAccess(tx, spaceContext.spaceId, actor.id, {
+          requireActive: true
+        });
+        if (liveSpace.role === 'member') {
+          const hasPerm = await this.repo.hasAnyMemberExpensePermission(tx, spaceContext.spaceId, actor.id);
+          if (!hasPerm) {
+            throw new AppError(
+              ErrorCodes.CATEGORY_PERMISSION_DENIED,
+              403,
+              'Member must have at least one granted expense category to register a counterparty'
+            );
+          }
+        }
         return this.repo.insertParty(tx, {
           spaceId: spaceContext.spaceId,
           name: body.name,
@@ -181,16 +153,26 @@ export class DebtsService {
     }
   }
 
-  async updateParty(spaceContext: SpaceContext, partyId: string, body: UpdateDebtPartyBody): Promise<DebtPartyDto> {
+  async updateParty(
+    spaceContext: SpaceContext,
+    actor: AuthUser,
+    partyId: string,
+    body: UpdateDebtPartyBody
+  ): Promise<DebtPartyDto> {
     const db = await this.dbProvider();
     const now = new Date();
     try {
       const updated = await db.transaction(async (tx) => {
+        await this.budgetingRepo.lockSpaceRow(tx, spaceContext.spaceId);
+        await this.spaceGuard.verifyLiveSpaceAccess(tx, spaceContext.spaceId, actor.id, {
+          requireOwner: true,
+          requireActive: true
+        });
         const existing = await this.repo.findPartyByIdInSpace(tx, spaceContext.spaceId, partyId);
         if (!existing) {
           throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Debt party not found');
         }
-        return this.repo.updateParty(tx, existing.id, {
+        return this.repo.updateParty(tx, spaceContext.spaceId, existing.id, {
           ...(body.name !== undefined ? { name: body.name } : {}),
           ...(body.contact !== undefined ? { contact: body.contact } : {}),
           ...(body.note !== undefined ? { note: body.note } : {}),
@@ -295,6 +277,11 @@ export class DebtsService {
     const eventDto = await db.transaction(async (tx) => {
       // Canonical lock 1: shared_spaces
       await this.budgetingRepo.lockSpaceRow(tx, spaceContext.spaceId);
+      const liveSpace = await this.spaceGuard.verifyLiveSpaceAccess(tx, spaceContext.spaceId, actor.id, {
+        requireActive: true,
+        requireOwner: isInflow
+      });
+      await this.spaceGuard.assertMonthNotSealed(tx, spaceContext.spaceId, yearMonth);
 
       const party = await this.repo.findPartyByIdInSpace(tx, spaceContext.spaceId, body.partyId);
       if (!party) {
@@ -313,12 +300,12 @@ export class DebtsService {
       if (category.type !== 'expense') {
         throw new AppError(
           ErrorCodes.CATEGORY_TYPE_MISMATCH,
-          422,
+          400,
           'Debt/loan events must reference an expense category'
         );
       }
 
-      if (!isInflow && spaceContext.role === 'member') {
+      if (!isInflow && liveSpace.role === 'member') {
         const permitted = await this.txRepo.hasMemberCategoryPermission(
           tx,
           spaceContext.spaceId,
@@ -347,7 +334,11 @@ export class DebtsService {
       assertOperationalWallet(wallet, 'RDN wallets cannot be used for debt/loan events');
 
       if (!isInflow && wallet.balance < body.amount) {
-        throw new AppError(ErrorCodes.INSUFFICIENT_WALLET_BALANCE, 422, 'Insufficient wallet balance');
+        throw new AppError(ErrorCodes.INSUFFICIENT_WALLET_BALANCE, 422, 'Insufficient wallet balance', {
+          walletId: wallet.id,
+          available: wallet.balance,
+          required: body.amount
+        });
       }
 
       // Canonical lock 3: monthly_category_budgets (category_id ASC)
@@ -374,7 +365,14 @@ export class DebtsService {
           }))
         );
         for (const item of fifo) {
-          await this.repo.updateContractSettlement(tx, item.contractId, item.newRemainingBalance, item.completed, now);
+          await this.repo.updateContractSettlement(
+            tx,
+            spaceContext.spaceId,
+            item.contractId,
+            item.newRemainingBalance,
+            item.completed,
+            now
+          );
           allocations.push({ contractId: item.contractId, appliedAmount: item.appliedAmount });
         }
       } else {
@@ -396,20 +394,26 @@ export class DebtsService {
 
       // Apply wallet & category budget updates
       if (isInflow) {
-        await this.walletsRepo.updateWalletBalance(tx, wallet.id, wallet.balance + body.amount, now);
+        await this.walletsRepo.updateWalletBalance(
+          tx,
+          wallet.id,
+          assertSafeIdrSum(wallet.balance, body.amount, 'walletBalance'),
+          now
+        );
         await this.budgetingRepo.updateMonthlyBudgetRow(
           tx,
+          spaceContext.spaceId,
           budget.id,
           {
-            allocatedAmount: budget.allocated_amount + body.amount,
+            allocatedAmount: assertSafeIdrSum(budget.allocated_amount, body.amount, 'allocatedAmount'),
             spentAmount: budget.spent_amount,
-            remainingBalance: budget.remaining_balance + body.amount,
+            remainingBalance: assertSafeIdrSum(budget.remaining_balance, body.amount, 'remainingBalance'),
             warningNotified: budget.warning_notified
           },
           now
         );
       } else {
-        const newSpent = budget.spent_amount + body.amount;
+        const newSpent = assertSafeIdrSum(budget.spent_amount, body.amount, 'spentAmount');
         const newRemaining = budget.remaining_balance - body.amount;
         const warn =
           !category.isSystem && shouldTriggerBudgetWarning(budget.allocated_amount, newSpent, budget.warning_notified);
@@ -417,6 +421,7 @@ export class DebtsService {
         await this.walletsRepo.updateWalletBalance(tx, wallet.id, wallet.balance - body.amount, now);
         await this.budgetingRepo.updateMonthlyBudgetRow(
           tx,
+          spaceContext.spaceId,
           budget.id,
           {
             allocatedAmount: budget.allocated_amount,

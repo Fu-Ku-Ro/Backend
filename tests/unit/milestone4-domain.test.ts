@@ -7,9 +7,21 @@ import { RecurringService } from '../../src/modules/recurring/service';
 import { TransactionsRepository } from '../../src/modules/transactions/repository';
 import { TransactionsService } from '../../src/modules/transactions/service';
 import { WalletsRepository } from '../../src/modules/wallets/repository';
+import { SpaceGuardExecutor } from '../../src/shared/domain/spaceGuards';
 import { AppError } from '../../src/shared/errors/appError';
 import { ErrorCodes } from '../../src/shared/errors/errorCodes';
 import { toWibDateString, toWibYearMonth } from '../../src/shared/time/wib';
+
+const ownerSpaceGuard: SpaceGuardExecutor = {
+  verifyLiveSpaceAccess: vi.fn(async (_tx, spaceId) => ({
+    spaceId,
+    role: 'owner' as const,
+    status: 'active' as const,
+    ownerTier: 'pro' as const
+  })),
+  isMonthSealed: vi.fn().mockResolvedValue(false),
+  assertMonthNotSealed: vi.fn().mockResolvedValue(undefined)
+};
 
 const SPACE_ID = '11111111-1111-4111-8111-111111111111';
 const OWNER_ID = '22222222-2222-4222-8222-222222222222';
@@ -32,6 +44,9 @@ function createFakeDb(): AppDb {
     execute: vi.fn().mockResolvedValue([]),
     select: vi.fn(() => ({
       from: vi.fn(() => ({
+        innerJoin: vi.fn(() => ({
+          where: vi.fn().mockResolvedValue([])
+        })),
         where: vi.fn().mockResolvedValue([])
       }))
     })),
@@ -70,7 +85,7 @@ describe('Milestone 4 domain invariants in services', () => {
       })
     } as unknown as BudgetingRepository;
 
-    const service = new BudgetingService(repo, async () => createFakeDb());
+    const service = new BudgetingService(repo, async () => createFakeDb(), ownerSpaceGuard);
 
     await expect(
       service.createOrScheduleRule(OWNER_SPACE, OWNER_USER, {
@@ -85,7 +100,7 @@ describe('Milestone 4 domain invariants in services', () => {
     });
 
     expect(scheduled.status).toBe('scheduled');
-    expect(repo.cancelRule).toHaveBeenCalledWith(expect.anything(), 'old-sched-id', expect.any(Date));
+    expect(repo.cancelRule).toHaveBeenCalledWith(expect.anything(), SPACE_ID, 'old-sched-id', expect.any(Date));
   });
 
   it('rejects Dana Sisa expense without >= 3 char note and enforces OCR duplicate rejection', async () => {
@@ -110,7 +125,13 @@ describe('Milestone 4 domain invariants in services', () => {
       updateWalletBalance: vi.fn()
     } as unknown as WalletsRepository;
 
-    const service = new TransactionsService(txRepo, budgetRepo, walletsRepo, async () => createFakeDb());
+    const service = new TransactionsService(
+      txRepo,
+      budgetRepo,
+      walletsRepo,
+      async () => createFakeDb(),
+      ownerSpaceGuard
+    );
 
     await expect(
       service.createTransaction(OWNER_SPACE, OWNER_USER, {
@@ -233,7 +254,7 @@ describe('Milestone 4 domain invariants in services', () => {
       updateWalletBalance: vi.fn().mockResolvedValue(undefined)
     } as unknown as WalletsRepository;
 
-    const service = new TransactionsService(txRepo, budgetRepo, walletsRepo, async () => db);
+    const service = new TransactionsService(txRepo, budgetRepo, walletsRepo, async () => db, ownerSpaceGuard);
     const created = await service.createTransaction(OWNER_SPACE, OWNER_USER, {
       type: 'expense',
       walletId: WALLET_ID,
@@ -248,6 +269,7 @@ describe('Milestone 4 domain invariants in services', () => {
     expect(created.categoryRemainingBalance).toBe(150000);
     expect(budgetRepo.updateMonthlyBudgetRow).toHaveBeenCalledWith(
       expect.anything(),
+      SPACE_ID,
       'budget-1',
       {
         allocatedAmount: 1000000,
@@ -313,7 +335,13 @@ describe('Milestone 4 domain invariants in services', () => {
       ])
     } as unknown as WalletsRepository;
 
-    const service = new TransactionsService(txRepo, budgetRepo, walletsRepo, async () => createFakeDb());
+    const service = new TransactionsService(
+      txRepo,
+      budgetRepo,
+      walletsRepo,
+      async () => createFakeDb(),
+      ownerSpaceGuard
+    );
     await expect(service.deleteTransaction(OWNER_SPACE, OWNER_USER, 'tx-inc-1')).rejects.toMatchObject({
       code: ErrorCodes.REVERSAL_NEGATIVE_BALANCE
     });
@@ -396,8 +424,12 @@ describe('Milestone 4 domain invariants in services', () => {
         updateWalletBalance: vi.fn().mockResolvedValue(undefined)
       }) as unknown as WalletsRepository;
 
-    const increaseService = new TransactionsService(txRepo, makeBudgetRepo(), makeWalletsRepo(), async () =>
-      createFakeDb()
+    const increaseService = new TransactionsService(
+      txRepo,
+      makeBudgetRepo(),
+      makeWalletsRepo(),
+      async () => createFakeDb(),
+      ownerSpaceGuard
     );
     const increased = await increaseService.updateTransaction(OWNER_SPACE, OWNER_USER, 'tx-inc-2', {
       amount: 700000,
@@ -405,8 +437,12 @@ describe('Milestone 4 domain invariants in services', () => {
     });
     expect(increased.walletBalance).toBe(350000);
 
-    const decreaseService = new TransactionsService(txRepo, makeBudgetRepo(), makeWalletsRepo(), async () =>
-      createFakeDb()
+    const decreaseService = new TransactionsService(
+      txRepo,
+      makeBudgetRepo(),
+      makeWalletsRepo(),
+      async () => createFakeDb(),
+      ownerSpaceGuard
     );
     await expect(
       decreaseService.updateTransaction(OWNER_SPACE, OWNER_USER, 'tx-inc-2', {
@@ -432,7 +468,7 @@ describe('Milestone 4 domain invariants in services', () => {
         retried_at: null,
         retried_by: null
       }),
-      findScheduleByIdInSpace: vi.fn().mockResolvedValue({
+      findScheduleByIdIncludingDeleted: vi.fn().mockResolvedValue({
         id: 'sched-1',
         spaceId: SPACE_ID,
         purpose: 'rule_income',
@@ -581,7 +617,14 @@ describe('Milestone 4 domain invariants in services', () => {
       insertAllocations: vi.fn().mockResolvedValue(undefined)
     } as unknown as TransactionsRepository;
 
-    const service = new RecurringService(recurringRepo, walletsRepo, budgetingRepo, txRepo, async () => createFakeDb());
+    const service = new RecurringService(
+      recurringRepo,
+      walletsRepo,
+      budgetingRepo,
+      txRepo,
+      async () => createFakeDb(),
+      ownerSpaceGuard
+    );
 
     await expect(
       service.createSchedule(OWNER_SPACE, OWNER_USER, {
@@ -598,13 +641,14 @@ describe('Milestone 4 domain invariants in services', () => {
     const retried = await service.retryLog(OWNER_SPACE, OWNER_USER, 'log-1');
     expect(retried.log.status).toBe('manually_retried');
     expect(retried.transaction.allocations).toEqual([
-      { categoryId: EXP_CAT_ID, allocationKind: 'rule', amount: 33 },
+      { categoryId: EXP_CAT_ID, categoryName: 'Needs', allocationKind: 'rule', amount: 33 },
       {
         categoryId: '88888888-8888-4888-8888-888888888888',
+        categoryName: 'Wants',
         allocationKind: 'rule',
         amount: 67
       },
-      { categoryId: DANA_SISA_ID, allocationKind: 'rounding_remainder', amount: 1 }
+      { categoryId: DANA_SISA_ID, categoryName: 'Dana Sisa', allocationKind: 'rounding_remainder', amount: 1 }
     ]);
   });
 
@@ -634,7 +678,7 @@ describe('Milestone 4 domain invariants in services', () => {
 
     const recurringRepo = {
       findScheduleByIdInSpace: vi.fn().mockResolvedValue(baseRow),
-      updateSchedule: vi.fn(async (_tx, _id, patch) => ({
+      updateSchedule: vi.fn(async (_tx, _spaceId, _id, patch) => ({
         ...baseRow,
         ...patch
       }))
@@ -663,16 +707,17 @@ describe('Milestone 4 domain invariants in services', () => {
       walletsRepo,
       budgetingRepo,
       {} as TransactionsRepository,
-      async () => createFakeDb()
+      async () => createFakeDb(),
+      ownerSpaceGuard
     );
 
-    const paused = await service.updateSchedule(OWNER_SPACE, 'sched-upd-1', {
+    const paused = await service.updateSchedule(OWNER_SPACE, OWNER_USER, 'sched-upd-1', {
       endDate: '2025-02-28'
     });
     expect(paused.status).toBe('paused');
 
     const todayWib = toWibDateString();
-    const advanced = await service.updateSchedule(OWNER_SPACE, 'sched-upd-1', {
+    const advanced = await service.updateSchedule(OWNER_SPACE, OWNER_USER, 'sched-upd-1', {
       endDate: '2099-12-31',
       status: 'active'
     });

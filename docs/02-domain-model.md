@@ -258,7 +258,7 @@ Although expenses exceeding remaining category budget are strictly rejected, the
 | State     | Description                                        | Allowed Actions                                                     | Valid Transitions                                                            |
 | --------- | -------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | `NoSpace` | User has no active or suspended `SpaceMembership`. | Manage own profile; create a `SharedSpace`; redeem an `InviteCode`. | `→ InSpace` (create space as `Owner`, or join via `InviteCode` as `Member`). |
-| `InSpace` | User belongs to exactly one `SharedSpace`.         | Governed by `SpaceMembership.role` and `status`.                    | `→ NoSpace` (Member leaves/removed, or Owner deletes space as sole member).  |
+| `InSpace` | User belongs to exactly one `SharedSpace`.         | Governed by `SpaceMembership.role` and `status`.                    | `→ NoSpace` (Member leaves/removed; self-service space deletion deferred from v1 per `NFR-03`). |
 
 ### 5.2 `SpaceMembership` Lifecycle
 
@@ -348,7 +348,7 @@ Although expenses exceeding remaining category budget are strictly rejected, the
 | Generate / revoke `InviteCode`                        | No            | No                          | No                                                         | No                   | Yes                                                          |
 | Remove `Member` / Transfer `Ownership`                | No            | No                          | No                                                         | No                   | Yes (lower-tier recipient applies downgrade after confirm)   |
 | Leave `SharedSpace`                                   | N/A           | Yes (immediate revocation)  | Yes (immediate revocation)                                 | Yes                  | Only after transferring ownership                            |
-| Delete `SharedSpace`                                  | N/A           | No                          | No                                                         | No                   | Only if sole member                                          |
+| Delete `SharedSpace`                                  | N/A           | No                          | No                                                         | No                   | Deferred from v1 (`NFR-03`)                                  |
 
 ---
 
@@ -364,7 +364,14 @@ All critical domain edge cases are locked to protect **Priority 1 (Balance Accur
 6. **Target-Balance Reconciliations & RDN Alerts:** Reconciliations take a new non-negative target balance, store the computed delta in an immutable log with an optional note, and notify all members when adjusting an `RDN` wallet.
 7. **Non-Destructive Archiving Guards:** Entities with history are never hard-deleted. Default wallets, `"Dana Sisa"`, non-zero-balance wallets, RDN wallets holding assets (`quantity > 0`), and categories with active budgets or active/scheduled rule/recurring references cannot be archived.
 8. **Budget Warning, Cross-Tier Ownership, Recurring & OCR Keys:** Budget warnings fire once per category per month at `>= 80%` spend; cross-tier ownership transfers require confirmation and keep the new Owner active first under standard downgrade rules; fixed recurring expenses support `daily`/`weekly`/`monthly`/`yearly` while day-1 rule failures notify all members for manual Owner resolution; and mobile OCR submissions use unique per-scan keys to prevent duplicate retries without blocking separate identical purchases.
-9. **AI Text Intake Guardrails:** AI natural-language parsing is strictly restricted to `Regular Expense` and `DebtLoanEvent` (`Borrow`, `DebtRepayment`, `Lend`, `LoanRepayment`) on non-RDN wallets and must enforce the exact same balance, budget, `"Dana Sisa"` note (`>= 3` non-whitespace chars), role, `Suspended`, and `MemberCategoryPermission` invariants. Ambiguous parses or unsupported operations are rejected explicitly without guessing, and committed requests enforce space-scoped idempotency keys.
+9. **AI Text Intake Guardrails:** AI natural-language parsing is strictly restricted to `Regular Expense` and `DebtLoanEvent` (`Borrow`, `DebtRepayment`, `Lend`, `LoanRepayment`) on non-RDN wallets and must enforce the exact same balance, budget, `"Dana Sisa"` note (`>= 3` non-whitespace chars on outflows), role, `Suspended`, and `MemberCategoryPermission` invariants. Ambiguous parses or unsupported operations are rejected explicitly without guessing, and committed requests enforce space-scoped idempotency keys.
+10. **Clarified Operational Policies:**
+    - **Subcategory Scope:** Budgets and `MemberCategoryPermission` grants apply strictly per exact `categoryId` (no automatic roll-up or inheritance from parent categories).
+    - **Manual Income on Rule-Bound Categories:** Manual non-recurring income always requires 100% explicit allocation across chosen `Expense` categories at recording time.
+    - **Debt/Loan Inflows & 80% Budget Warning:** `Borrow` and `Loan Repaid` events increase both `allocated_amount` and `remaining_balance` of the chosen `Expense` category (updating the denominator for the `>= 80%` monthly budget warning check).
+    - **Sealed Period Lock (`23:59 WIB`):** Once `month-end-reset` records completion for a space and `yearMonth`, any write targeting that month (even during `23:59:00–23:59:59 WIB` on the last day of the month) is rejected with `PERIOD_LOCKED`.
+    - **OCR Submission Key Retention:** An `ocrSubmissionKey` stays reserved within the `SharedSpace` even after a transaction is soft-deleted, preventing accidental duplicate mobile retries.
+    - **Failed Recurring Retry:** Retrying a failed recurring execution log records the resulting transaction on `todayWIB` (the current open WIB month). If a `rule_income` schedule has no matching `Active` `BudgetingRule` (or any rule-line category is archived), execution fails explicitly rather than dumping funds silently into `"Dana Sisa"`. Regular transactions created by `recurring` remain editable/deletable in the current open month like other regular transactions.
 
 ---
 

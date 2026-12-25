@@ -98,14 +98,23 @@ export class SummariesRepository {
       });
   }
 
-  async computeMonthlySummaryLive(db: DbExecutor, spaceId: string, yearMonth: string): Promise<MonthlySummaryDto> {
-    const [txTotals, categoryRows, assetRows, debtRows, danaSisaCat] = await Promise.all([
-      db
+  async computeMonthlySummaryLive(
+    db: DbExecutor,
+    spaceId: string,
+    yearMonth: string,
+    inExistingTx = false
+  ): Promise<MonthlySummaryDto> {
+    const runQueries = async (runner: DbExecutor): Promise<MonthlySummaryDto> => {
+      // Single sequential pass inside REPEATABLE READ eliminates both pool saturation (max: 3) and MVCC read skew
+      const txByTypeAndCat = await runner
         .select({
           type: transactions.type,
+          categoryId: transactions.categoryId,
+          categoryName: categories.name,
           total: sql<number>`coalesce(sum(${transactions.amount}), 0)`
         })
         .from(transactions)
+        .leftJoin(categories, eq(transactions.categoryId, categories.id))
         .where(
           and(
             eq(transactions.spaceId, spaceId),
@@ -113,147 +122,147 @@ export class SummariesRepository {
             eq(transactions.isDeleted, false)
           )
         )
-        .groupBy(transactions.type),
-      db
-        .select({
-          categoryId: transactions.categoryId,
-          categoryName: categories.name,
-          totalExpense: sql<number>`coalesce(sum(${transactions.amount}), 0)`
-        })
-        .from(transactions)
-        .innerJoin(categories, eq(transactions.categoryId, categories.id))
-        .where(
-          and(
-            eq(transactions.spaceId, spaceId),
-            eq(transactions.yearMonth, yearMonth),
-            eq(transactions.type, 'expense'),
-            eq(transactions.isDeleted, false)
-          )
-        )
-        .groupBy(transactions.categoryId, categories.name),
-      db
+        .groupBy(transactions.type, transactions.categoryId, categories.name);
+
+      const assetRows = await runner
         .select({
           side: assetTrades.side,
           total: sql<number>`coalesce(sum(${assetTrades.totalAmount}), 0)`
         })
         .from(assetTrades)
         .where(and(eq(assetTrades.spaceId, spaceId), eq(assetTrades.yearMonth, yearMonth)))
-        .groupBy(assetTrades.side),
-      db
+        .groupBy(assetTrades.side);
+
+      const debtRows = await runner
         .select({
           kind: debtLoanEvents.kind,
           total: sql<number>`coalesce(sum(${debtLoanEvents.amount}), 0)`
         })
         .from(debtLoanEvents)
         .where(and(eq(debtLoanEvents.spaceId, spaceId), eq(debtLoanEvents.yearMonth, yearMonth)))
-        .groupBy(debtLoanEvents.kind),
-      db
+        .groupBy(debtLoanEvents.kind);
+
+      const danaSisaCat = await runner
         .select({ id: categories.id })
         .from(categories)
         .where(and(eq(categories.spaceId, spaceId), eq(categories.isSystem, true)))
-        .limit(1)
-    ]);
-
-    let totalRegularIncome = 0;
-    let totalRegularExpense = 0;
-    for (const row of txTotals) {
-      if (row.type === 'income') totalRegularIncome = Number(row.total);
-      if (row.type === 'expense') totalRegularExpense = Number(row.total);
-    }
-
-    let totalAssetPurchases = 0;
-    let totalAssetSales = 0;
-    for (const row of assetRows) {
-      if (row.side === 'buy') totalAssetPurchases = Number(row.total);
-      if (row.side === 'sell') totalAssetSales = Number(row.total);
-    }
-
-    let totalBorrowed = 0;
-    let totalDebtRepaid = 0;
-    let totalLent = 0;
-    let totalLoanCollected = 0;
-    for (const row of debtRows) {
-      if (row.kind === 'borrow') totalBorrowed = Number(row.total);
-      if (row.kind === 'debt_repayment') totalDebtRepaid = Number(row.total);
-      if (row.kind === 'lend') totalLent = Number(row.total);
-      if (row.kind === 'loan_repayment') totalLoanCollected = Number(row.total);
-    }
-
-    let openingBalance = 0;
-    let inflows = 0;
-    let spent = 0;
-    let rolloverIn = 0;
-    let closingBalance = 0;
-
-    const dsId = danaSisaCat[0]?.id;
-    if (dsId) {
-      const [dsRow] = await db
-        .select()
-        .from(monthlyCategoryBudgets)
-        .where(
-          and(
-            eq(monthlyCategoryBudgets.spaceId, spaceId),
-            eq(monthlyCategoryBudgets.yearMonth, yearMonth),
-            eq(monthlyCategoryBudgets.categoryId, dsId)
-          )
-        )
         .limit(1);
 
-      if (dsRow) {
-        openingBalance = Number(dsRow.openingBalance);
-        inflows = Number(dsRow.allocatedAmount);
-        spent = Number(dsRow.spentAmount);
-        rolloverIn = Number(dsRow.rolloverInAmount);
-        closingBalance = Number(dsRow.remainingBalance);
-      } else {
-        const [prior] = await db
-          .select({ remainingBalance: monthlyCategoryBudgets.remainingBalance })
+      let totalRegularIncome = 0;
+      let totalRegularExpense = 0;
+      const categoryBreakdown: SnapshotCategoryItem[] = [];
+
+      for (const row of txByTypeAndCat) {
+        const amt = Number(row.total);
+        if (row.type === 'income') {
+          totalRegularIncome += amt;
+        } else if (row.type === 'expense') {
+          totalRegularExpense += amt;
+          categoryBreakdown.push({
+            categoryId: row.categoryId,
+            categoryName: row.categoryName ?? 'Unknown Category',
+            totalExpense: amt
+          });
+        }
+      }
+
+      categoryBreakdown.sort((a, b) => b.totalExpense - a.totalExpense || a.categoryName.localeCompare(b.categoryName));
+
+      let totalAssetPurchases = 0;
+      let totalAssetSales = 0;
+      for (const row of assetRows) {
+        if (row.side === 'buy') totalAssetPurchases = Number(row.total);
+        if (row.side === 'sell') totalAssetSales = Number(row.total);
+      }
+
+      let totalBorrowed = 0;
+      let totalDebtRepaid = 0;
+      let totalLent = 0;
+      let totalLoanCollected = 0;
+      for (const row of debtRows) {
+        if (row.kind === 'borrow') totalBorrowed = Number(row.total);
+        if (row.kind === 'debt_repayment') totalDebtRepaid = Number(row.total);
+        if (row.kind === 'lend') totalLent = Number(row.total);
+        if (row.kind === 'loan_repayment') totalLoanCollected = Number(row.total);
+      }
+
+      let openingBalance = 0;
+      let inflows = 0;
+      let spent = 0;
+      let rolloverIn = 0;
+      let closingBalance = 0;
+
+      const dsId = danaSisaCat[0]?.id;
+      if (dsId) {
+        const [dsRow] = await runner
+          .select()
           .from(monthlyCategoryBudgets)
           .where(
             and(
               eq(monthlyCategoryBudgets.spaceId, spaceId),
-              eq(monthlyCategoryBudgets.categoryId, dsId),
-              lt(monthlyCategoryBudgets.yearMonth, yearMonth)
+              eq(monthlyCategoryBudgets.yearMonth, yearMonth),
+              eq(monthlyCategoryBudgets.categoryId, dsId)
             )
           )
-          .orderBy(desc(monthlyCategoryBudgets.yearMonth))
           .limit(1);
-        openingBalance = prior ? Number(prior.remainingBalance) : 0;
-        closingBalance = openingBalance;
+
+        if (dsRow) {
+          openingBalance = Number(dsRow.openingBalance);
+          inflows = Number(dsRow.allocatedAmount);
+          spent = Number(dsRow.spentAmount);
+          rolloverIn = Number(dsRow.rolloverInAmount);
+          closingBalance = Number(dsRow.remainingBalance);
+        } else {
+          const [prior] = await runner
+            .select({ remainingBalance: monthlyCategoryBudgets.remainingBalance })
+            .from(monthlyCategoryBudgets)
+            .where(
+              and(
+                eq(monthlyCategoryBudgets.spaceId, spaceId),
+                eq(monthlyCategoryBudgets.categoryId, dsId),
+                lt(monthlyCategoryBudgets.yearMonth, yearMonth)
+              )
+            )
+            .orderBy(desc(monthlyCategoryBudgets.yearMonth))
+            .limit(1);
+          openingBalance = prior ? Number(prior.remainingBalance) : 0;
+          closingBalance = openingBalance;
+        }
       }
+
+      return {
+        yearMonth,
+        source: 'live',
+        totalRegularIncome,
+        totalRegularExpense,
+        netRegularCashflow: totalRegularIncome - totalRegularExpense,
+        totalAssetPurchases,
+        totalAssetSales,
+        debtLoanFlows: {
+          totalBorrowed,
+          totalDebtRepaid,
+          totalLent,
+          totalLoanCollected
+        },
+        danaSisa: {
+          openingBalance,
+          inflows,
+          spent,
+          rolloverIn,
+          closingBalance,
+          usagePct: calculateDanaSisaUsagePct(openingBalance, inflows, spent)
+        },
+        categoryBreakdown
+      };
+    };
+
+    if (!inExistingTx && 'transaction' in db && typeof db.transaction === 'function') {
+      return (db as { transaction: (...args: unknown[]) => Promise<MonthlySummaryDto> }).transaction(
+        async (tx: DbExecutor) => runQueries(tx),
+        { isolationLevel: 'repeatable read', accessMode: 'read only' }
+      );
     }
 
-    const categoryBreakdown: SnapshotCategoryItem[] = categoryRows
-      .map((r) => ({
-        categoryId: r.categoryId,
-        categoryName: r.categoryName,
-        totalExpense: Number(r.totalExpense)
-      }))
-      .sort((a, b) => b.totalExpense - a.totalExpense || a.categoryName.localeCompare(b.categoryName));
-
-    return {
-      yearMonth,
-      source: 'live',
-      totalRegularIncome,
-      totalRegularExpense,
-      netRegularCashflow: totalRegularIncome - totalRegularExpense,
-      totalAssetPurchases,
-      totalAssetSales,
-      debtLoanFlows: {
-        totalBorrowed,
-        totalDebtRepaid,
-        totalLent,
-        totalLoanCollected
-      },
-      danaSisa: {
-        openingBalance,
-        inflows,
-        spent,
-        rolloverIn,
-        closingBalance,
-        usagePct: calculateDanaSisaUsagePct(openingBalance, inflows, spent)
-      },
-      categoryBreakdown
-    };
+    return runQueries(db);
   }
 }

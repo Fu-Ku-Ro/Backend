@@ -15,7 +15,7 @@ Node.js `>= 24.22.3` (Node 24 LTS) · TypeScript (`strict`, `ES2024`) · Express
 
 ## Non-Negotiables
 
-- **Backend-Only Data Access & Live Isolation:** Clients never query Supabase DB directly (PostgreSQL RLS defaults to deny-all). Space-scoped routes derive `spaceId` implicitly from a **live `space_memberships` query** (`requireSpaceMembership`) — never from URL params or request body. Foreign-space or missing IDs always return `404 RESOURCE_NOT_FOUND`. `Suspended` members are read-only (`403` on writes); removed/former members are revoked immediately.
+- **Backend-Only Data Access & Live Isolation:** Clients never query Supabase DB directly (PostgreSQL RLS defaults to deny-all). Space-scoped routes derive `spaceId` implicitly from a **live `space_memberships` query** (`requireSpaceMembership`) — never from URL params or request body — and mutating Services re-verify live membership, role, `isActive`, and Owner `plan_tier` inside their ACID transaction after `lockSpaceRow`. Foreign-space or missing IDs always return `404 RESOURCE_NOT_FOUND`. `Suspended` members are read-only on financial & space-admin writes (`403`), while still allowed `GET` reads, `POST /api/v1/space/leave`, and notification read-state updates; removed/former members are revoked immediately.
 - **Explicit Drizzle ACID Transactions (No Business-Logic DB Triggers):** Wallet balances, budgets, `"Dana Sisa"`, debt FIFO contracts, and asset holdings are maintained inside Drizzle `db.transaction` blocks in Services—never via PL/pgSQL business triggers (`ADR-0001`). Always lock rows with `SELECT ... FOR UPDATE` in canonical order: `shared_spaces` → `wallets (id ASC)` → `monthly_category_budgets (category_id ASC)` → `debt_loan_contracts (created_at ASC, id ASC)` / `asset_holdings`.
 - **Validate at Boundary & No Mass Assignment:** Validate every `params`, `query`, and `body` with strict Zod schemas (`src/modules/*/schema.ts`); reject unknown fields and map allowlisted fields explicitly into Drizzle queries.
 - **Feature-First Unidirectional Layering:** Keep `routes.ts → middlewares → controller.ts → service.ts → repository.ts` (`db | tx`). Keep business logic out of controllers and repositories; cross-module writes compose multiple repositories inside one Service ACID transaction.
@@ -56,7 +56,6 @@ npm test               # Vitest unit + integration suites (once configured)
 Then exercise the changed endpoints (`tests/integration/` via Supertest or `bruno/`): happy path (`200`/`201`), validation (`400`), unauthenticated (`401`), unauthorized/suspended (`403`), cross-tenant/not found (`404`), and domain invariant conflicts (`409`/`422`).
 
 <!-- agent-ninja-START -->
-
 ## Agent Skills
 
 > **IMPORTANT**: Prefer skill-led reasoning over pre-training-led reasoning.

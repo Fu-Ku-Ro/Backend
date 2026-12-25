@@ -23,7 +23,8 @@ export function requestContext(req: Request, res: Response, next: NextFunction):
         statusCode: res.statusCode,
         durationMs: Date.now() - startedAt,
         userId: req.user?.id,
-        spaceId: req.spaceContext?.spaceId
+        spaceId: req.spaceContext?.spaceId,
+        errorCode: typeof res.locals.errorCode === 'string' ? res.locals.errorCode : undefined
       },
       'http_request'
     );

@@ -27,7 +27,7 @@ export class SpacesController {
 
   renameSpace = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.renameSpace(req.spaceContext!, req.body);
+      const result = await this.service.renameSpace(req.spaceContext!, req.user!, req.body);
       sendSuccess(res, result);
       return;
     } catch (err) {
@@ -67,7 +67,7 @@ export class SpacesController {
 
   removeMember = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.removeMember(req.spaceContext!, String(req.params.membershipId));
+      const result = await this.service.removeMember(req.spaceContext!, req.user!, String(req.params.membershipId));
       sendSuccess(res, result);
       return;
     } catch (err) {
@@ -77,7 +77,7 @@ export class SpacesController {
 
   transferOwnership = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.transferOwnership(req.spaceContext!, req.body);
+      const result = await this.service.transferOwnership(req.spaceContext!, req.user!, req.body);
       sendSuccess(res, result);
       return;
     } catch (err) {
@@ -107,7 +107,7 @@ export class SpacesController {
 
   revokeInvite = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.revokeInvite(req.spaceContext!, String(req.params.inviteId));
+      const result = await this.service.revokeInvite(req.spaceContext!, req.user!, String(req.params.inviteId));
       sendSuccess(res, result);
       return;
     } catch (err) {

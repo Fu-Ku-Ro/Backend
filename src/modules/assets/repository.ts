@@ -99,6 +99,7 @@ export class AssetsRepository {
 
   async updateHoldingState(
     tx: DbExecutor,
+    spaceId: string,
     holdingId: string,
     values: { quantity: string; totalCostBasis: number; name?: string; updatedAt: Date }
   ) {
@@ -110,7 +111,7 @@ export class AssetsRepository {
         ...(values.name !== undefined ? { name: values.name } : {}),
         updatedAt: values.updatedAt
       })
-      .where(eq(assetHoldings.id, holdingId))
+      .where(and(eq(assetHoldings.id, holdingId), eq(assetHoldings.spaceId, spaceId)))
       .returning();
     return updated;
   }

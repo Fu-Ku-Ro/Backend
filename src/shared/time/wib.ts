@@ -13,12 +13,16 @@ function pad2(value: number): string {
   return String(value).padStart(2, '0');
 }
 
+function pad4(value: number): string {
+  return String(value).padStart(4, '0');
+}
+
 /**
  * Formats an instant into a fixed Asia/Jakarta (WIB, UTC+7) YYYY-MM-DD date string.
  */
 export function toWibDateString(date: Date = new Date()): string {
   const shifted = toShiftedWibDate(date);
-  const year = shifted.getUTCFullYear();
+  const year = pad4(shifted.getUTCFullYear());
   const month = pad2(shifted.getUTCMonth() + 1);
   const day = pad2(shifted.getUTCDate());
   return `${year}-${month}-${day}`;
@@ -33,9 +37,12 @@ export function toWibYearMonth(date: Date = new Date()): string {
 
 /**
  * Returns the number of calendar days in the given year and 1-based month.
+ * Uses setUTCFullYear so years 0..99 are never coerced to 1900..1999.
  */
 export function getLastDayOfMonth(year: number, month: number): number {
-  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const d = new Date(0);
+  d.setUTCFullYear(year, month, 0);
+  return d.getUTCDate();
 }
 
 /**
@@ -52,7 +59,7 @@ export function isLastDayOfWibMonth(date: Date = new Date()): boolean {
  */
 export function normalizeDayOfMonth(year: number, month: number, dayOfMonth: number): string {
   const clampedDay = Math.min(dayOfMonth, getLastDayOfMonth(year, month));
-  return `${year}-${pad2(month)}-${pad2(clampedDay)}`;
+  return `${pad4(year)}-${pad2(month)}-${pad2(clampedDay)}`;
 }
 
 /**
@@ -65,7 +72,7 @@ export function getPreviousYearMonth(yearMonth: string): string {
   }
   const year = Number(match[1]);
   const month = Number(match[2]);
-  return month === 1 ? `${year - 1}-12` : `${year}-${pad2(month - 1)}`;
+  return month === 1 ? `${pad4(year - 1)}-12` : `${pad4(year)}-${pad2(month - 1)}`;
 }
 
 /**
@@ -78,7 +85,7 @@ export function getNextYearMonth(yearMonth: string): string {
   }
   const year = Number(match[1]);
   const month = Number(match[2]);
-  return month === 12 ? `${year + 1}-01` : `${year}-${pad2(month + 1)}`;
+  return month === 12 ? `${pad4(year + 1)}-01` : `${pad4(year)}-${pad2(month + 1)}`;
 }
 
 /**

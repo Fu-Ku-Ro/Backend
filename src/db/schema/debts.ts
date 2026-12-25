@@ -56,7 +56,7 @@ export const debtLoanContracts = pgTable(
       .on(table.spaceId, table.partyId, table.direction, table.createdAt.asc(), table.id.asc())
       .where(sql`${table.status} = 'active'`),
     index('idx_debt_contracts_due_reminders')
-      .on(table.dueDate)
+      .on(table.spaceId, table.dueDate)
       .where(sql`${table.status} = 'active' AND ${table.dueDate} IS NOT NULL`),
     index('idx_debt_contracts_party').on(table.partyId),
     index('idx_debt_contracts_created_by').on(table.createdBy),

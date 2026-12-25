@@ -4,6 +4,7 @@ import {
   budgetingRules,
   categories,
   DbExecutor,
+  memberCategoryPermissions,
   monthlyCategoryBudgets,
   recurringSchedules
 } from '../../db';
@@ -155,5 +156,11 @@ export class CategoriesRepository {
       .update(categories)
       .set({ status: 'archived', archivedAt: new Date(), updatedAt: new Date() })
       .where(and(eq(categories.id, categoryId), eq(categories.spaceId, spaceId)));
+  }
+
+  async deletePermissionsForCategory(tx: DbExecutor, spaceId: string, categoryId: string): Promise<void> {
+    await tx
+      .delete(memberCategoryPermissions)
+      .where(and(eq(memberCategoryPermissions.spaceId, spaceId), eq(memberCategoryPermissions.categoryId, categoryId)));
   }
 }

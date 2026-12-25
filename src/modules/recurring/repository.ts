@@ -47,28 +47,42 @@ export class RecurringRepository {
     return row ?? null;
   }
 
+  async findScheduleByIdIncludingDeleted(db: DbExecutor, spaceId: string, scheduleId: string) {
+    const [row] = await db
+      .select()
+      .from(recurringSchedules)
+      .where(and(eq(recurringSchedules.id, scheduleId), eq(recurringSchedules.spaceId, spaceId)))
+      .limit(1);
+    return row ?? null;
+  }
+
   async insertSchedule(tx: DbExecutor, values: typeof recurringSchedules.$inferInsert) {
     const [created] = await tx.insert(recurringSchedules).values(values).returning();
     return created;
   }
 
-  async updateSchedule(tx: DbExecutor, scheduleId: string, values: Partial<typeof recurringSchedules.$inferInsert>) {
+  async updateSchedule(
+    tx: DbExecutor,
+    spaceId: string,
+    scheduleId: string,
+    values: Partial<typeof recurringSchedules.$inferInsert>
+  ) {
     const [updated] = await tx
       .update(recurringSchedules)
       .set(values)
-      .where(eq(recurringSchedules.id, scheduleId))
+      .where(and(eq(recurringSchedules.id, scheduleId), eq(recurringSchedules.spaceId, spaceId)))
       .returning();
     return updated;
   }
 
-  async softDeleteSchedule(tx: DbExecutor, scheduleId: string, now: Date): Promise<void> {
+  async softDeleteSchedule(tx: DbExecutor, spaceId: string, scheduleId: string, now: Date): Promise<void> {
     await tx
       .update(recurringSchedules)
       .set({
         status: 'deleted',
         updatedAt: now
       })
-      .where(eq(recurringSchedules.id, scheduleId));
+      .where(and(eq(recurringSchedules.id, scheduleId), eq(recurringSchedules.spaceId, spaceId)));
   }
 
   async listLogsPaginated(db: DbExecutor, spaceId: string, query: ListRecurringLogsQuery) {
@@ -114,7 +128,14 @@ export class RecurringRepository {
     return rows[0] ?? null;
   }
 
-  async markLogManuallyRetried(tx: DbExecutor, logId: string, transactionId: string, retriedBy: string, now: Date) {
+  async markLogManuallyRetried(
+    tx: DbExecutor,
+    spaceId: string,
+    logId: string,
+    transactionId: string,
+    retriedBy: string,
+    now: Date
+  ) {
     const [updated] = await tx
       .update(recurringExecutionLogs)
       .set({
@@ -124,7 +145,7 @@ export class RecurringRepository {
         retriedAt: now,
         retriedBy
       })
-      .where(eq(recurringExecutionLogs.id, logId))
+      .where(and(eq(recurringExecutionLogs.id, logId), eq(recurringExecutionLogs.spaceId, spaceId)))
       .returning();
     return updated;
   }

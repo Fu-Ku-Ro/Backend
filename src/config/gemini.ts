@@ -40,6 +40,45 @@ export type AiParserProvider = (text: string, context: AiParseContext) => Promis
 
 const GEMINI_TIMEOUT_MS = 5000;
 
+let cachedGeminiClient: {
+  apiKey: string;
+  client: { models: { generateContent: (...args: never[]) => Promise<{ text?: string }> } };
+} | null = null;
+
+async function getGeminiClient(apiKey: string) {
+  if (cachedGeminiClient && cachedGeminiClient.apiKey === apiKey) {
+    return cachedGeminiClient.client;
+  }
+  const { GoogleGenAI } = await import('@google/genai');
+  const client = new GoogleGenAI({ apiKey }) as unknown as {
+    models: { generateContent: (...args: never[]) => Promise<{ text?: string }> };
+  };
+  cachedGeminiClient = { apiKey, client };
+  return client;
+}
+
+const GEMINI_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    status: { type: 'STRING', enum: ['supported', 'unsupported', 'ambiguous'] },
+    operation: {
+      type: 'STRING',
+      enum: ['expense', 'borrow', 'debt_repayment', 'lend', 'loan_repayment'],
+      nullable: true
+    },
+    amount: { type: 'INTEGER', nullable: true },
+    walletId: { type: 'STRING', nullable: true },
+    categoryId: { type: 'STRING', nullable: true },
+    partyId: { type: 'STRING', nullable: true },
+    occurredDate: { type: 'STRING', nullable: true },
+    dueDate: { type: 'STRING', nullable: true },
+    note: { type: 'STRING', nullable: true },
+    reason: { type: 'STRING', nullable: true },
+    missingFields: { type: 'ARRAY', items: { type: 'STRING' }, nullable: true }
+  },
+  required: ['status']
+};
+
 const optionalValidDate = z
   .string()
   .nullable()
@@ -111,10 +150,10 @@ export function createGeminiParserProvider(): AiParserProvider {
         reject(new AppError(ErrorCodes.AI_PROVIDER_UNAVAILABLE, 503, 'AI provider timed out'));
       }, GEMINI_TIMEOUT_MS);
     });
+    void timeoutPromise.catch(() => undefined);
 
     try {
-      const { GoogleGenAI } = await import('@google/genai');
-      const ai = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
+      const ai = await getGeminiClient(env.GEMINI_API_KEY);
 
       const userPrompt = JSON.stringify({
         todayWib: context.todayWib,
@@ -125,19 +164,22 @@ export function createGeminiParserProvider(): AiParserProvider {
         inputText: text
       });
 
-      const response = await Promise.race([
-        ai.models.generateContent({
-          model: env.GEMINI_MODEL,
-          contents: userPrompt,
-          config: {
-            systemInstruction: SYSTEM_PROMPT,
-            responseMimeType: 'application/json',
-            temperature: 0,
-            abortSignal: controller.signal
-          }
-        }),
-        timeoutPromise
-      ]);
+      const generatePromise = (
+        ai.models.generateContent as unknown as (params: Record<string, unknown>) => Promise<{ text?: string }>
+      )({
+        model: env.GEMINI_MODEL,
+        contents: userPrompt,
+        config: {
+          systemInstruction: SYSTEM_PROMPT,
+          responseMimeType: 'application/json',
+          responseSchema: GEMINI_RESPONSE_SCHEMA,
+          temperature: 0,
+          abortSignal: controller.signal
+        }
+      });
+      void generatePromise.catch(() => undefined);
+
+      const response = await Promise.race([generatePromise, timeoutPromise]);
 
       const rawText = response.text?.trim();
       if (!rawText) {

@@ -1,14 +1,18 @@
 import { z } from 'zod';
+import { httpUrlSchema, uuidSchema } from '../../shared/http/validation';
 
 export const updateMeBodySchema = z
   .strictObject({
     displayName: z.string().trim().min(1).max(120).nullable().optional(),
-    photoUrl: z.url().nullable().optional(),
+    photoUrl: httpUrlSchema.nullable().optional(),
     notificationPreferences: z
       .strictObject({
         budgetWarnings: z.boolean().optional(),
         debtReminders: z.boolean().optional(),
         push: z.boolean().optional()
+      })
+      .refine((prefs) => Object.keys(prefs).length > 0, {
+        message: 'At least one notification preference must be provided'
       })
       .optional()
   })
@@ -30,7 +34,7 @@ export const createApiKeyBodySchema = z.strictObject({
 });
 
 export const apiKeyParamsSchema = z.strictObject({
-  keyId: z.uuid()
+  keyId: uuidSchema
 });
 
 export type UpdateMeBody = z.infer<typeof updateMeBodySchema>;

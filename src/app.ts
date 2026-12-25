@@ -90,7 +90,13 @@ export function createApp(options: CreateAppOptions = {}): Application {
     : null;
 
   app.use(
-    cors(allowedOrigins && allowedOrigins.length > 0 ? { origin: allowedOrigins, credentials: true } : undefined)
+    cors(
+      allowedOrigins && allowedOrigins.length > 0
+        ? { origin: allowedOrigins, credentials: true }
+        : isProduction
+          ? { origin: false }
+          : undefined
+    )
   );
 
   app.use(requestContext);

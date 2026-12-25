@@ -1,4 +1,4 @@
-import { and, count, desc, eq, inArray } from 'drizzle-orm';
+import { and, count, desc, eq, sql } from 'drizzle-orm';
 import { DbExecutor, notificationRecipients, notifications } from '../../db';
 import { ListNotificationsQuery } from './schema';
 
@@ -103,26 +103,20 @@ export class NotificationsRepository {
   }
 
   async markAllRead(db: DbExecutor, spaceId: string, userId: string, now: Date): Promise<number> {
-    const spaceNotificationsSubquery = db
-      .select({ id: notifications.id })
-      .from(notifications)
-      .where(eq(notifications.spaceId, spaceId));
+    const rows = await db.execute<{ marked_count: number }>(
+      sql`WITH updated AS (
+            UPDATE ${notificationRecipients} nr
+            SET is_read = true, read_at = ${now.toISOString()}::timestamptz
+            FROM ${notifications} n
+            WHERE nr.notification_id = n.id
+              AND n.space_id = ${spaceId}::uuid
+              AND nr.user_id = ${userId}::uuid
+              AND nr.is_read = false
+            RETURNING 1
+          )
+          SELECT count(*)::int AS marked_count FROM updated`
+    );
 
-    const updated = await db
-      .update(notificationRecipients)
-      .set({
-        isRead: true,
-        readAt: now
-      })
-      .where(
-        and(
-          eq(notificationRecipients.userId, userId),
-          eq(notificationRecipients.isRead, false),
-          inArray(notificationRecipients.notificationId, spaceNotificationsSubquery)
-        )
-      )
-      .returning({ notificationId: notificationRecipients.notificationId });
-
-    return updated.length;
+    return Number(rows[0]?.marked_count ?? 0);
   }
 }

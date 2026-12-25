@@ -1,0 +1,24 @@
+meta {
+  name: Create Balance Adjustment
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/api/v1/wallet-balance-adjustments
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+body:json {
+  {
+    "walletId": "00000000-0000-4000-8000-000000000001",
+    "targetBalance": 1000000,
+    "occurredDate": "2026-12-25",
+    "note": "Opening balance"
+  }
+}

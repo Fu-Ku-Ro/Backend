@@ -31,10 +31,29 @@ export interface AssetCostReductionResult {
   remainingCostBasis: number;
 }
 
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
 function assertSafeNonNegativeInt(value: number, fieldName: string): void {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new AppError(ErrorCodes.VALIDATION_ERROR, 400, `${fieldName} must be a non-negative safe integer`);
   }
+}
+
+/**
+ * Safely adds two non-negative IDR integer amounts, rejecting overflow past Number.MAX_SAFE_INTEGER.
+ */
+export function assertSafeIdrSum(a: number, b: number, fieldName = 'amount'): number {
+  assertSafeNonNegativeInt(a, fieldName);
+  assertSafeNonNegativeInt(b, fieldName);
+  const sum = BigInt(a) + BigInt(b);
+  if (sum > MAX_SAFE_BIGINT) {
+    throw new AppError(
+      ErrorCodes.VALIDATION_ERROR,
+      422,
+      `${fieldName} exceeds maximum safe IDR integer (${Number.MAX_SAFE_INTEGER})`
+    );
+  }
+  return Number(sum);
 }
 
 /**
@@ -81,7 +100,7 @@ export function allocateByBudgetingRule(incomeAmount: number, lines: RuleLineInp
 }
 
 /**
- * Computes monthly-window "Dana Sisa" usage percentage rounded to 2 decimals.
+ * Computes monthly-window "Dana Sisa" usage percentage rounded half-up to 2 decimals using exact BigInt arithmetic.
  */
 export function calculateDanaSisaUsagePct(
   openingBalance: number,
@@ -92,11 +111,12 @@ export function calculateDanaSisaUsagePct(
   assertSafeNonNegativeInt(inflowsInMonth, 'inflowsInMonth');
   assertSafeNonNegativeInt(spentInMonth, 'spentInMonth');
 
-  const available = openingBalance + inflowsInMonth;
-  if (available === 0) {
+  const available = BigInt(openingBalance) + BigInt(inflowsInMonth);
+  if (available === 0n) {
     return 0;
   }
-  return Math.round((spentInMonth / available) * 10_000) / 100;
+  const hundredths = (BigInt(spentInMonth) * 20_000n + available) / (2n * available);
+  return Number(hundredths) / 100;
 }
 
 /**
@@ -126,11 +146,12 @@ export function computeFifoAllocations(amount: number, contracts: FifoContractIn
     .filter((c) => c.remainingBalance > 0)
     .sort((a, b) => {
       const diff = a.createdAt.getTime() - b.createdAt.getTime();
-      return diff !== 0 ? diff : a.id.localeCompare(b.id);
+      if (diff !== 0) return diff;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
 
-  const totalRemaining = ordered.reduce((acc, c) => acc + c.remainingBalance, 0);
-  if (ordered.length === 0 || totalRemaining === 0) {
+  const totalRemainingBig = ordered.reduce((acc, c) => acc + BigInt(c.remainingBalance), 0n);
+  if (ordered.length === 0 || totalRemainingBig === 0n) {
     throw new AppError(
       ErrorCodes.NO_ACTIVE_OBLIGATIONS,
       422,
@@ -138,12 +159,12 @@ export function computeFifoAllocations(amount: number, contracts: FifoContractIn
     );
   }
 
-  if (amount > totalRemaining) {
+  if (BigInt(amount) > totalRemainingBig) {
     throw new AppError(
       ErrorCodes.DEBT_OVERPAYMENT_REJECTED,
       422,
       'Payment amount exceeds total active remaining balance for this party',
-      { availableRemaining: totalRemaining, requested: amount }
+      { availableRemaining: Number(totalRemainingBig), requested: amount }
     );
   }
 

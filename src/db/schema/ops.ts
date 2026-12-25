@@ -110,6 +110,7 @@ export const notificationRecipients = pgTable(
   },
   (table) => [
     primaryKey({ columns: [table.notificationId, table.userId] }),
+    index('idx_notif_recipients_user_all').on(table.userId, table.notificationId.desc()),
     index('idx_notif_recipients_user_unread')
       .on(table.userId, table.notificationId.desc())
       .where(sql`${table.isRead} = false`)

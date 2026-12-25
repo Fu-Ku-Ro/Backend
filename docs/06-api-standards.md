@@ -26,10 +26,10 @@
 
 1. **Plural `kebab-case` Nouns:** Collections use lowercase plural kebab-case nouns (e.g., `/api/v1/wallets`, `/api/v1/wallet-transfers`, `/api/v1/budgeting-rules`, `/api/v1/debt-parties`, `/api/v1/asset-holdings`, `/api/v1/recurring-schedules`).
 2. **Implicit Tenant Scoping (`INV-02`):** Because every user belongs to at most one active or suspended Shared Space (`uq_space_memberships_one_active_space_per_user`), space-scoped resource routes **never** accept `:spaceId` in the URL path, query string, or JSON body. The middleware `requireSpaceMembership` resolves `spaceId` exclusively from live `space_memberships` in PostgreSQL, eliminating cross-tenant `spaceId` tampering.
-3. **Current Space Management (`/api/v1/space`):** Because a user has at most one active Shared Space at a time, space administration uses the singular `/api/v1/space` prefix (e.g., `/api/v1/space`, `/api/v1/space/members`, `/api/v1/space/invites`, `/api/v1/space/ownership`).
+3. **Current Space Management (`/api/v1/space`):** Because a user has at most one active Shared Space at a time, space administration uses the singular `/api/v1/space` prefix (e.g., `/api/v1/space`, `/api/v1/space/members`, `/api/v1/space/invites`, `/api/v1/space/transfer-ownership`).
 4. **HTTP Method Semantics:**
    - `GET`: safe, idempotent reads (never mutates financial state).
-   - `POST`: creates resources or triggers explicit domain commands (e.g., `POST /api/v1/spaces/join`, `POST /api/v1/recurring-schedules/:id/retry`).
+   - `POST`: creates resources or triggers explicit domain commands (e.g., `POST /api/v1/space/join`, `POST /api/v1/recurring-schedules/logs/:logId/retry`).
    - `PATCH`: partial updates using allowlisted Zod fields (`PUT` is not used in v1 to avoid accidental full-replacement wipes).
    - `DELETE`: deletes current-month regular transactions (soft delete) or revokes/removes memberships, FCM tokens, or active invites. Always returns `200 OK` with a JSON envelope (never empty `204`).
 
@@ -224,7 +224,7 @@ All error codes use uppercase `SNAKE_CASE` so web and mobile clients can branch 
 | `INVITE_CODE_USED`                  | 409  | Invite Code was already redeemed                                              |
 | `INVITE_CODE_REVOKED`               | 409  | Invite Code was revoked by the Owner                                          |
 | `OWNER_LEAVE_REQUIRES_TRANSFER`     | 422  | Owner attempted to leave space while other members remain                     |
-| `SPACE_DELETE_REQUIRES_SOLE_MEMBER` | 422  | Owner attempted to delete space while other members remain                    |
+| `SPACE_DELETE_REQUIRES_SOLE_MEMBER` | 422  | _(Reserved for future SaaS; self-service space deletion deferred in v1 per `NFR-03`)_ |
 | `DOWNGRADE_CONFIRMATION_REQUIRED`   | 400  | Ownership transfer to lower-tier Member missing `confirmDowngrade: true`      |
 | `RATE_LIMIT_EXCEEDED`               | 429  | Too many failed Invite Code attempts or cooldown active (check `Retry-After`) |
 
@@ -302,7 +302,7 @@ All list endpoints (`transactions`, `wallet-transfers`, `wallet-balance-adjustme
    - `POST /api/internal/jobs/month-end-reset` and `POST /api/internal/jobs/daily-wib` are strictly idempotent per `(space_id, job_type, period_key)` and always return `200 OK` with `{ spacesProcessed, spacesSucceeded, spacesFailed }` even when re-invoked for the same WIB date.
 4. **Explicit Confirmation Flags:**
    - Transfers involving an `RDN` wallet must include `"rdnConfirmed": true`; otherwise the backend rejects with `400 RDN_CONFIRMATION_REQUIRED`.
-   - Ownership transfers to a Member on a lower Plan Tier must include `"confirmDowngrade": true`; otherwise the backend returns `400 DOWNGRADE_CONFIRMATION_REQUIRED` with `details` listing the expected downgrade impact (`walletsToBlock`, `membersToSuspend`).
+   - Ownership transfers that would newly block additional wallets or newly suspend active members under the target Owner's Plan Tier must include `"confirmDowngrade": true`; otherwise the backend returns `400 DOWNGRADE_CONFIRMATION_REQUIRED` with `details` listing the expected downgrade impact (`walletsToBlock`, `membersToSuspend`). Tier upgrades and same-tier transfers do not require confirmation.
 
 ---
 

@@ -1,10 +1,12 @@
 import { getDb } from '../../config/db';
 import { AppDb } from '../../db';
+import { SpaceGuardExecutor, SpaceGuardRepository } from '../../shared/domain/spaceGuards';
 import { AppError } from '../../shared/errors/appError';
 import { ErrorCodes } from '../../shared/errors/errorCodes';
 import { buildPaginationMeta, PaginationMeta } from '../../shared/http/response';
 import { addDecimal8, formatDecimal8, parseDecimal8 } from '../../shared/money/decimal';
 import {
+  assertSafeIdrSum,
   computeAssetSaleCostReduction,
   hasValidDanaSisaNote,
   shouldTriggerBudgetWarning
@@ -54,7 +56,9 @@ function computeAverageUnitCost(quantityStr: string, totalCostBasis: number): nu
   if (scaledQty <= 0n || totalCostBasis <= 0) {
     return 0;
   }
-  return Number((BigInt(totalCostBasis) * 100_000_000n) / scaledQty);
+  const unitBig = (BigInt(totalCostBasis) * 100_000_000n) / scaledQty;
+  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+  return unitBig > maxSafe ? Number.MAX_SAFE_INTEGER : Number(unitBig);
 }
 
 function toHoldingDto(row: {
@@ -134,7 +138,8 @@ export class AssetsService {
     private readonly repo: AssetsRepository = new AssetsRepository(),
     private readonly walletsRepo: WalletsRepository = new WalletsRepository(),
     private readonly budgetingRepo: BudgetingRepository = new BudgetingRepository(),
-    private readonly dbProvider: () => Promise<AppDb> = getDb
+    private readonly dbProvider: () => Promise<AppDb> = getDb,
+    private readonly spaceGuard: SpaceGuardExecutor = new SpaceGuardRepository()
   ) {}
 
   async listHoldings(spaceContext: SpaceContext, query: ListAssetHoldingsQuery): Promise<AssetHoldingDto[]> {
@@ -177,6 +182,11 @@ export class AssetsService {
     const result = await db.transaction(async (tx) => {
       // Canonical lock 1: shared_spaces
       await this.budgetingRepo.lockSpaceRow(tx, spaceContext.spaceId);
+      await this.spaceGuard.verifyLiveSpaceAccess(tx, spaceContext.spaceId, actor.id, {
+        requireOwner: true,
+        requireActive: true
+      });
+      await this.spaceGuard.assertMonthNotSealed(tx, spaceContext.spaceId, yearMonth);
 
       if (body.side === 'buy') {
         const [category] = await this.budgetingRepo.findCategoriesByIdsInSpace(tx, spaceContext.spaceId, [
@@ -189,7 +199,7 @@ export class AssetsService {
           throw new AppError(ErrorCodes.CATEGORY_ARCHIVED, 422, 'Expense category is archived');
         }
         if (category.type !== 'expense') {
-          throw new AppError(ErrorCodes.CATEGORY_TYPE_MISMATCH, 422, 'Asset purchases require an expense category');
+          throw new AppError(ErrorCodes.CATEGORY_TYPE_MISMATCH, 400, 'Asset purchases require an expense category');
         }
         if (category.isSystem && !hasValidDanaSisaNote(body.note)) {
           throw new AppError(
@@ -204,7 +214,11 @@ export class AssetsService {
         assertActiveRdnWallet(wallet);
 
         if (wallet.balance < body.totalAmount) {
-          throw new AppError(ErrorCodes.INSUFFICIENT_WALLET_BALANCE, 422, 'Insufficient RDN wallet balance');
+          throw new AppError(ErrorCodes.INSUFFICIENT_WALLET_BALANCE, 422, 'Insufficient RDN wallet balance', {
+            walletId: wallet.id,
+            available: wallet.balance,
+            required: body.totalAmount
+          });
         }
 
         // Canonical lock 3: monthly_category_budgets (category_id ASC)
@@ -224,18 +238,20 @@ export class AssetsService {
           name: body.name
         });
 
+        const existingQtyScaled = parseDecimal8(String(holding.quantity));
         const nextQty = addDecimal8(String(holding.quantity), normalizedQty);
-        const nextCostBasis = holding.total_cost_basis + body.totalAmount;
+        const nextCostBasis = assertSafeIdrSum(holding.total_cost_basis, body.totalAmount, 'totalCostBasis');
 
         await this.walletsRepo.updateWalletBalance(tx, wallet.id, wallet.balance - body.totalAmount, now);
 
-        const newSpent = budget.spent_amount + body.totalAmount;
+        const newSpent = assertSafeIdrSum(budget.spent_amount, body.totalAmount, 'spentAmount');
         const newRemaining = budget.remaining_balance - body.totalAmount;
         const warn =
           !category.isSystem && shouldTriggerBudgetWarning(budget.allocated_amount, newSpent, budget.warning_notified);
 
         await this.budgetingRepo.updateMonthlyBudgetRow(
           tx,
+          spaceContext.spaceId,
           budget.id,
           {
             allocatedAmount: budget.allocated_amount,
@@ -246,10 +262,10 @@ export class AssetsService {
           now
         );
 
-        const updatedHolding = await this.repo.updateHoldingState(tx, holding.id, {
+        const updatedHolding = await this.repo.updateHoldingState(tx, spaceContext.spaceId, holding.id, {
           quantity: nextQty,
           totalCostBasis: nextCostBasis,
-          name: body.name,
+          ...(existingQtyScaled === 0n ? { name: body.name } : {}),
           updatedAt: now
         });
 
@@ -308,9 +324,14 @@ export class AssetsService {
         normalizedQty
       );
 
-      await this.walletsRepo.updateWalletBalance(tx, wallet.id, wallet.balance + body.totalAmount, now);
+      await this.walletsRepo.updateWalletBalance(
+        tx,
+        wallet.id,
+        assertSafeIdrSum(wallet.balance, body.totalAmount, 'walletBalance'),
+        now
+      );
 
-      const updatedHolding = await this.repo.updateHoldingState(tx, holding.id, {
+      const updatedHolding = await this.repo.updateHoldingState(tx, spaceContext.spaceId, holding.id, {
         quantity: reduction.remainingQty,
         totalCostBasis: reduction.remainingCostBasis,
         updatedAt: now

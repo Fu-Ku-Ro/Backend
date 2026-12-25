@@ -1,6 +1,9 @@
-import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { DbExecutor, fcmTokens, sharedSpaces, spaceMemberships, userApiKeys, users } from '../../db';
 import { PlanTier } from '../../config/tiers';
+import { AppError } from '../../shared/errors/appError';
+import { ErrorCodes } from '../../shared/errors/errorCodes';
+import { isUniqueViolationOn } from '../../shared/errors/pgErrors';
 
 export interface UserProfileRow {
   id: string;
@@ -8,6 +11,7 @@ export interface UserProfileRow {
   displayName: string | null;
   photoUrl: string | null;
   planTier: PlanTier;
+  isActive: boolean;
   notificationPreferences: { budgetWarnings: boolean; debtReminders: boolean; push: boolean };
 }
 
@@ -21,6 +25,10 @@ export interface UserSpaceMembershipSummary {
 }
 
 export class AuthRepository {
+  async lockUserRow(tx: DbExecutor, userId: string): Promise<void> {
+    await tx.execute(sql`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`);
+  }
+
   async upsertUserOnAccess(
     db: DbExecutor,
     id: string,
@@ -29,39 +37,79 @@ export class AuthRepository {
   ): Promise<UserProfileRow> {
     const [existing] = await db.select().from(users).where(eq(users.id, id)).limit(1);
     if (existing) {
+      if (existing.email !== email) {
+        try {
+          const [synced] = await db
+            .update(users)
+            .set({ email, lastLoginAt: new Date(), updatedAt: new Date() })
+            .where(eq(users.id, id))
+            .returning();
+          return {
+            id: synced.id,
+            email: synced.email,
+            displayName: synced.displayName,
+            photoUrl: synced.photoUrl,
+            planTier: synced.planTier as PlanTier,
+            isActive: synced.isActive,
+            notificationPreferences: synced.notificationPreferences
+          };
+        } catch (err) {
+          if (isUniqueViolationOn(err, 'users_email_unique')) {
+            throw new AppError(
+              ErrorCodes.DUPLICATE_RESOURCE,
+              409,
+              'Email address is already associated with another account'
+            );
+          }
+          throw err;
+        }
+      }
       return {
         id: existing.id,
         email: existing.email,
         displayName: existing.displayName,
         photoUrl: existing.photoUrl,
         planTier: existing.planTier as PlanTier,
+        isActive: existing.isActive,
         notificationPreferences: existing.notificationPreferences
       };
     }
 
-    const [created] = await db
-      .insert(users)
-      .values({
-        id,
-        email,
-        displayName: defaults?.displayName ?? null,
-        photoUrl: defaults?.photoUrl ?? null,
-        planTier: 'free'
-      })
-      .onConflictDoUpdate({
-        target: users.id,
-        set: { email, lastLoginAt: new Date(), updatedAt: new Date() }
-      })
-      .returning();
+    try {
+      const [created] = await db
+        .insert(users)
+        .values({
+          id,
+          email,
+          displayName: defaults?.displayName ?? null,
+          photoUrl: defaults?.photoUrl ?? null,
+          planTier: 'free'
+        })
+        .onConflictDoUpdate({
+          target: users.id,
+          set: { email, lastLoginAt: new Date(), updatedAt: new Date() }
+        })
+        .returning();
 
-    return {
-      id: created.id,
-      email: created.email,
-      displayName: created.displayName,
-      photoUrl: created.photoUrl,
-      planTier: created.planTier as PlanTier,
-      notificationPreferences: created.notificationPreferences
-    };
+      return {
+        id: created.id,
+        email: created.email,
+        displayName: created.displayName,
+        photoUrl: created.photoUrl,
+        planTier: created.planTier as PlanTier,
+        isActive: created.isActive,
+        notificationPreferences: created.notificationPreferences
+      };
+    } catch (err) {
+      if (isUniqueViolationOn(err, 'users_email_unique')) {
+        throw new AppError(
+          ErrorCodes.DUPLICATE_RESOURCE,
+          409,
+          'Email address is already associated with another account'
+        );
+      }
+      throw err;
+    }
   }
 
   async findSpaceMembershipSummary(db: DbExecutor, userId: string): Promise<UserSpaceMembershipSummary | null> {
@@ -115,8 +163,23 @@ export class AuthRepository {
       displayName: updated.displayName,
       photoUrl: updated.photoUrl,
       planTier: updated.planTier as PlanTier,
+      isActive: updated.isActive,
       notificationPreferences: updated.notificationPreferences
     };
+  }
+
+  async findFcmTokenOwner(db: DbExecutor, token: string): Promise<string | null> {
+    const [row] = await db
+      .select({ userId: fcmTokens.userId })
+      .from(fcmTokens)
+      .where(eq(fcmTokens.token, token))
+      .limit(1);
+    return row?.userId ?? null;
+  }
+
+  async countFcmTokensByUser(db: DbExecutor, userId: string): Promise<number> {
+    const [row] = await db.select({ total: count() }).from(fcmTokens).where(eq(fcmTokens.userId, userId));
+    return Number(row?.total ?? 0);
   }
 
   async upsertFcmToken(
@@ -155,7 +218,16 @@ export class AuthRepository {
       })
       .from(userApiKeys)
       .where(eq(userApiKeys.userId, userId))
-      .orderBy(desc(userApiKeys.createdAt));
+      .orderBy(desc(userApiKeys.createdAt))
+      .limit(100);
+  }
+
+  async countActiveApiKeysByUser(db: DbExecutor, userId: string): Promise<number> {
+    const [row] = await db
+      .select({ total: count() })
+      .from(userApiKeys)
+      .where(and(eq(userApiKeys.userId, userId), isNull(userApiKeys.revokedAt)));
+    return Number(row?.total ?? 0);
   }
 
   async createApiKey(db: DbExecutor, input: { userId: string; name: string; keyHash: string; keyPrefix: string }) {

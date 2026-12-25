@@ -1,5 +1,6 @@
 import { getDb } from '../../config/db';
 import { AppDb } from '../../db';
+import { SpaceGuardExecutor, SpaceGuardRepository } from '../../shared/domain/spaceGuards';
 import { AppError } from '../../shared/errors/appError';
 import { ErrorCodes } from '../../shared/errors/errorCodes';
 import { calculateDanaSisaUsagePct } from '../../shared/money/idr';
@@ -72,7 +73,8 @@ function toRuleDto(
 export class BudgetingService {
   constructor(
     private readonly repo: BudgetingRepository = new BudgetingRepository(),
-    private readonly dbProvider: () => Promise<AppDb> = getDb
+    private readonly dbProvider: () => Promise<AppDb> = getDb,
+    private readonly spaceGuard: SpaceGuardExecutor = new SpaceGuardRepository()
   ) {}
 
   async getBudgets(spaceContext: SpaceContext, query: GetBudgetsQuery): Promise<MonthlyBudgetsDto> {
@@ -80,9 +82,12 @@ export class BudgetingService {
     const currentWibMonth = toWibYearMonth();
     const targetMonth = query.yearMonth ?? currentWibMonth;
 
-    const [allCategories, budgetRows] = await Promise.all([
+    const [allCategories, budgetRows, isCurrentMonthSealed] = await Promise.all([
       this.repo.listSpaceCategories(db, spaceContext.spaceId),
-      this.repo.listMonthlyBudgets(db, spaceContext.spaceId, targetMonth)
+      this.repo.listMonthlyBudgets(db, spaceContext.spaceId, targetMonth),
+      targetMonth === currentWibMonth
+        ? this.spaceGuard.isMonthSealed(db, spaceContext.spaceId, targetMonth)
+        : Promise.resolve(false)
     ]);
 
     const categoryById = new Map(allCategories.map((c) => [c.id, c]));
@@ -141,7 +146,7 @@ export class BudgetingService {
 
     return {
       yearMonth: targetMonth,
-      isClosedMonth: targetMonth < currentWibMonth,
+      isClosedMonth: targetMonth < currentWibMonth || isCurrentMonthSealed,
       danaSisa: danaSisaDto,
       categories: categoriesDto
     };
@@ -203,6 +208,10 @@ export class BudgetingService {
 
     return db.transaction(async (tx) => {
       await this.repo.lockSpaceRow(tx, spaceContext.spaceId);
+      await this.spaceGuard.verifyLiveSpaceAccess(tx, spaceContext.spaceId, actor.id, {
+        requireOwner: true,
+        requireActive: true
+      });
 
       const categoryIds = [body.incomeCategoryId, ...seenExpenseIds];
       const foundCategories = await this.repo.findCategoriesByIdsInSpace(tx, spaceContext.spaceId, categoryIds);
@@ -216,7 +225,7 @@ export class BudgetingService {
         throw new AppError(ErrorCodes.CATEGORY_ARCHIVED, 422, 'Income category is archived');
       }
       if (incomeCat.type !== 'income') {
-        throw new AppError(ErrorCodes.CATEGORY_TYPE_MISMATCH, 422, 'Rule source category must be an income category');
+        throw new AppError(ErrorCodes.CATEGORY_TYPE_MISMATCH, 400, 'Rule source category must be an income category');
       }
 
       for (const line of body.lines) {
@@ -227,11 +236,11 @@ export class BudgetingService {
         if (expCat.status === 'archived') {
           throw new AppError(ErrorCodes.CATEGORY_ARCHIVED, 422, `Category "${expCat.name}" is archived`);
         }
-        if (expCat.type !== 'expense' || expCat.isSystem) {
+        if (expCat.type !== 'expense') {
           throw new AppError(
             ErrorCodes.CATEGORY_TYPE_MISMATCH,
-            422,
-            'Rule lines must reference active non-system expense categories'
+            400,
+            'Rule lines must reference active expense categories'
           );
         }
       }
@@ -244,7 +253,7 @@ export class BudgetingService {
       if (activeRule) {
         const existingScheduled = await this.repo.findScheduledRule(tx, spaceContext.spaceId);
         if (existingScheduled) {
-          await this.repo.cancelRule(tx, existingScheduled.id, now);
+          await this.repo.cancelRule(tx, spaceContext.spaceId, existingScheduled.id, now);
         }
         nextStatus = 'scheduled';
         effectiveMonth = getNextYearMonth(currentWibMonth);
@@ -271,18 +280,22 @@ export class BudgetingService {
     });
   }
 
-  async cancelScheduledRule(spaceContext: SpaceContext): Promise<{ deleted: true; id: string }> {
+  async cancelScheduledRule(spaceContext: SpaceContext, actor: AuthUser): Promise<{ deleted: true; id: string }> {
     const db = await this.dbProvider();
     const now = new Date();
 
     return db.transaction(async (tx) => {
       await this.repo.lockSpaceRow(tx, spaceContext.spaceId);
+      await this.spaceGuard.verifyLiveSpaceAccess(tx, spaceContext.spaceId, actor.id, {
+        requireOwner: true,
+        requireActive: true
+      });
       const scheduled = await this.repo.findScheduledRule(tx, spaceContext.spaceId);
       if (!scheduled) {
         throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'No scheduled budgeting rule exists');
       }
 
-      await this.repo.cancelRule(tx, scheduled.id, now);
+      await this.repo.cancelRule(tx, spaceContext.spaceId, scheduled.id, now);
       return { deleted: true, id: scheduled.id };
     });
   }

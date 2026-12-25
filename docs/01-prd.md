@@ -407,8 +407,8 @@ This group covers direct operations on real wallet balances outside regular inco
 - **Owner-Only Administrative Actions:**
   1. Creating and revoking invite codes.
   2. Removing members from the shared space.
-  3. Transferring ownership to another member _(if transferring to a Member on a lower plan tier while wallets or members exceed the new Owner's limits, explicit confirmation is required and standard non-destructive downgrade rules apply immediately, keeping the new Owner active first)_.
-  4. Deleting the shared space (only when the Owner is the sole remaining member).
+  3. Transferring ownership to another member _(if transferring to a Member whose tier causes any active additional wallet to become blocked or any active member to become suspended, explicit confirmation is required and standard non-destructive downgrade rules apply immediately, keeping the new Owner active first)_.
+  4. _(Deferred in v1)_ Deleting the shared space (self-service space and account deletion are deferred from v1 under `NFR-03`; Owner-only right is reserved for future public SaaS).
   5. Exporting data _(Owner-only permission is locked; the export feature itself is deferred to future phases)_.
 
 ### Member Departure and Removal (Finalized)

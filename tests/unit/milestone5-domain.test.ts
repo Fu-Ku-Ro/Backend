@@ -15,9 +15,23 @@ import { SummariesService } from '../../src/modules/summaries/service';
 import { TransactionsRepository } from '../../src/modules/transactions/repository';
 import { TransactionsService } from '../../src/modules/transactions/service';
 import { WalletsRepository } from '../../src/modules/wallets/repository';
+import { SpaceGuardExecutor } from '../../src/shared/domain/spaceGuards';
 import { AppError } from '../../src/shared/errors/appError';
 import { ErrorCodes } from '../../src/shared/errors/errorCodes';
 import { toWibDateString, toWibYearMonth } from '../../src/shared/time/wib';
+
+function makeSpaceGuard(role: 'owner' | 'member' = 'owner'): SpaceGuardExecutor {
+  return {
+    verifyLiveSpaceAccess: vi.fn(async (_tx, spaceId, _actorId, opts) => {
+      if (opts?.requireOwner && role !== 'owner') {
+        throw new AppError(ErrorCodes.OWNER_ROLE_REQUIRED, 403, 'Owner required');
+      }
+      return { spaceId, role, status: 'active' as const, ownerTier: 'pro' as const };
+    }),
+    isMonthSealed: vi.fn().mockResolvedValue(false),
+    assertMonthNotSealed: vi.fn().mockResolvedValue(undefined)
+  };
+}
 
 const SPACE_ID = '11111111-1111-4111-8111-111111111111';
 const OWNER_ID = '22222222-2222-4222-8222-222222222222';
@@ -142,7 +156,14 @@ describe('Milestone 5 domain invariants', () => {
       hasMemberCategoryPermission: vi.fn().mockResolvedValue(true)
     } as unknown as TransactionsRepository;
 
-    const service = new DebtsService(debtsRepo, walletsRepo, budgetRepo, txRepo, async () => createFakeDb());
+    const service = new DebtsService(
+      debtsRepo,
+      walletsRepo,
+      budgetRepo,
+      txRepo,
+      async () => createFakeDb(),
+      makeSpaceGuard('member')
+    );
 
     // Member cannot record borrow
     await expect(
@@ -158,9 +179,18 @@ describe('Milestone 5 domain invariants', () => {
       })
     ).rejects.toMatchObject({ code: ErrorCodes.OWNER_ROLE_REQUIRED });
 
+    const ownerService = new DebtsService(
+      debtsRepo,
+      walletsRepo,
+      budgetRepo,
+      txRepo,
+      async () => createFakeDb(),
+      makeSpaceGuard('owner')
+    );
+
     // Overpayment rejected
     await expect(
-      service.createEvent(OWNER_SPACE, OWNER_USER, {
+      ownerService.createEvent(OWNER_SPACE, OWNER_USER, {
         partyId: PARTY_ID,
         kind: 'debt_repayment',
         walletId: WALLET_ID,
@@ -173,7 +203,7 @@ describe('Milestone 5 domain invariants', () => {
     ).rejects.toMatchObject({ code: ErrorCodes.DEBT_OVERPAYMENT_REJECTED });
 
     // FIFO repayment across 2 contracts
-    const repaid = await service.createEvent(OWNER_SPACE, OWNER_USER, {
+    const repaid = await ownerService.createEvent(OWNER_SPACE, OWNER_USER, {
       partyId: PARTY_ID,
       kind: 'debt_repayment',
       walletId: WALLET_ID,
@@ -191,6 +221,7 @@ describe('Milestone 5 domain invariants', () => {
     expect(debtsRepo.updateContractSettlement).toHaveBeenNthCalledWith(
       1,
       expect.anything(),
+      SPACE_ID,
       'c-1',
       0,
       true,
@@ -199,6 +230,7 @@ describe('Milestone 5 domain invariants', () => {
     expect(debtsRepo.updateContractSettlement).toHaveBeenNthCalledWith(
       2,
       expect.anything(),
+      SPACE_ID,
       'c-2',
       150000,
       false,
@@ -271,7 +303,13 @@ describe('Milestone 5 domain invariants', () => {
       lockSpaceRow: vi.fn().mockResolvedValue(undefined)
     } as unknown as BudgetingRepository;
 
-    const service = new AssetsService(assetsRepo, walletsRepo, budgetRepo, async () => createFakeDb());
+    const service = new AssetsService(
+      assetsRepo,
+      walletsRepo,
+      budgetRepo,
+      async () => createFakeDb(),
+      makeSpaceGuard('owner')
+    );
 
     // Oversell rejected
     await expect(
@@ -307,24 +345,28 @@ describe('Milestone 5 domain invariants', () => {
 
   it('SummariesService returns snapshot for closed months and live aggregation for open month', async () => {
     const repo = {
-      findSnapshotByMonth: vi.fn().mockResolvedValue({
-        yearMonth: '2025-10',
-        totalRegularIncome: 8000000,
-        totalRegularExpense: 3000000,
-        totalAssetPurchases: 500000,
-        totalAssetSales: 0,
-        totalBorrowed: 0,
-        totalDebtRepaid: 0,
-        totalLent: 0,
-        totalLoanCollected: 0,
-        danaSisaOpening: 100000,
-        danaSisaInflows: 50000,
-        danaSisaSpent: 0,
-        danaSisaRolloverIn: 200000,
-        danaSisaClosing: 350000,
-        danaSisaUsagePct: '0.00',
-        categoryBreakdown: [{ categoryId: EXP_CAT_ID, categoryName: 'Food', totalExpense: 3000000 }]
-      }),
+      findSnapshotByMonth: vi.fn().mockImplementation(async (_db, _spaceId, yearMonth: string) =>
+        yearMonth === '2025-10'
+          ? {
+              yearMonth: '2025-10',
+              totalRegularIncome: 8000000,
+              totalRegularExpense: 3000000,
+              totalAssetPurchases: 500000,
+              totalAssetSales: 0,
+              totalBorrowed: 0,
+              totalDebtRepaid: 0,
+              totalLent: 0,
+              totalLoanCollected: 0,
+              danaSisaOpening: 100000,
+              danaSisaInflows: 50000,
+              danaSisaSpent: 0,
+              danaSisaRolloverIn: 200000,
+              danaSisaClosing: 350000,
+              danaSisaUsagePct: '0.00',
+              categoryBreakdown: [{ categoryId: EXP_CAT_ID, categoryName: 'Food', totalExpense: 3000000 }]
+            }
+          : null
+      ),
       computeMonthlySummaryLive: vi.fn().mockResolvedValue({
         yearMonth: toWibYearMonth(),
         source: 'live',
@@ -354,7 +396,7 @@ describe('Milestone 5 domain invariants', () => {
       reserveIngestionSlot: vi.fn().mockResolvedValue('log-1'),
       finalizeIngestionLog: vi.fn().mockResolvedValue(undefined),
       loadSpaceContextCatalog: vi.fn().mockResolvedValue({
-        wallets: [{ id: WALLET_ID, name: 'BCA', type: 'bank', isDefault: true }],
+        wallets: [{ id: WALLET_ID, name: 'BCA', type: 'bank', status: 'active', isDefault: true }],
         expenseCategories: [{ id: EXP_CAT_ID, name: 'Jajan', isSystem: false, permitted: true }],
         debtParties: []
       }),
@@ -442,7 +484,7 @@ describe('Milestone 5 domain invariants', () => {
       reserveIngestionSlot: vi.fn().mockResolvedValue('log-perm-1'),
       finalizeIngestionLog: vi.fn().mockResolvedValue(undefined),
       loadSpaceContextCatalog: vi.fn().mockResolvedValue({
-        wallets: [{ id: WALLET_ID, name: 'BCA', type: 'bank', isDefault: true }],
+        wallets: [{ id: WALLET_ID, name: 'BCA', type: 'bank', status: 'active', isDefault: true }],
         expenseCategories: [{ id: EXP_CAT_ID, name: 'Secret', isSystem: false, permitted: false }],
         debtParties: []
       }),

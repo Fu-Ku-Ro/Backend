@@ -122,12 +122,20 @@ export class TransactionsRepository {
     await tx.insert(transactionBudgetAllocations).values(rows);
   }
 
-  async deleteAllocationsByTransactionId(tx: DbExecutor, transactionId: string): Promise<void> {
-    await tx.delete(transactionBudgetAllocations).where(eq(transactionBudgetAllocations.transactionId, transactionId));
+  async deleteAllocationsByTransactionId(tx: DbExecutor, spaceId: string, transactionId: string): Promise<void> {
+    await tx
+      .delete(transactionBudgetAllocations)
+      .where(
+        and(
+          eq(transactionBudgetAllocations.spaceId, spaceId),
+          eq(transactionBudgetAllocations.transactionId, transactionId)
+        )
+      );
   }
 
   async updateTransaction(
     tx: DbExecutor,
+    spaceId: string,
     transactionId: string,
     values: {
       walletId: string;
@@ -141,11 +149,21 @@ export class TransactionsRepository {
       updatedAt: Date;
     }
   ) {
-    const [updated] = await tx.update(transactions).set(values).where(eq(transactions.id, transactionId)).returning();
+    const [updated] = await tx
+      .update(transactions)
+      .set(values)
+      .where(and(eq(transactions.id, transactionId), eq(transactions.spaceId, spaceId)))
+      .returning();
     return updated;
   }
 
-  async softDeleteTransaction(tx: DbExecutor, transactionId: string, deletedBy: string, now: Date): Promise<void> {
+  async softDeleteTransaction(
+    tx: DbExecutor,
+    spaceId: string,
+    transactionId: string,
+    deletedBy: string,
+    now: Date
+  ): Promise<void> {
     await tx
       .update(transactions)
       .set({
@@ -154,6 +172,6 @@ export class TransactionsRepository {
         deletedBy,
         updatedAt: now
       })
-      .where(sql`${transactions.id} = ${transactionId}`);
+      .where(sql`${transactions.id} = ${transactionId} AND ${transactions.spaceId} = ${spaceId}`);
   }
 }

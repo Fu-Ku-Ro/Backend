@@ -158,8 +158,9 @@ Each feature module under `src/modules/<feature>/` keeps strict unidirectional d
    - If no active membership row exists (including after leaving or being removed), returns `403` / `404` immediately even before JWT expiration.
    - Attaches `req.spaceContext` (`spaceId`, `role`, `membershipStatus`, `ownerTier`).
 5. **Role & Suspension Guards:**
-   - `requireActiveMemberForWrite`: rejects `Suspended` members on any write endpoint (`POST`, `PUT`, `PATCH`, `DELETE`) while allowing `GET` read endpoints.
+   - `requireActiveMemberForWrite`: rejects `Suspended` members on financial and space-administration write endpoints (`POST`, `PATCH`, `DELETE`), while still allowing `Suspended` members to leave the space (`POST /api/v1/space/leave`) and manage their own notification read state (`PATCH /api/v1/notifications/:notificationId/read`, `POST /api/v1/notifications/read-all`).
    - `requireOwner`: rejects non-owner `Member` requests with `403`.
+   - Every mutating Service also re-verifies live membership, role, `isActive`, and Owner `plan_tier` inside its ACID transaction right after `lockSpaceRow` so concurrent ownership transfers cannot leave stale `req.spaceContext` privileges in flight.
 6. **Input Validation (`validate`):** Validates `params`, `query`, and `body` with Zod schemas; rejects unknown/disallowed fields so mass assignment cannot reach Services.
 7. **Service-Level Granular Checks:** For permitted non-owner expense writes (`Regular Expense`, `Pay Debt`, `Lend`), Services verify inside the transaction that the Member holds an explicit `MemberCategoryPermission` for the requested `Expense` category (and `"Dana Sisa"` cannot be used unless explicitly granted by the Owner).
 8. **Unified Error Handling (`errorMiddleware`):** Catches all errors forwarded via `next(error)` (including Express 5 rejected async promises), maps domain/validation/PostgreSQL constraint errors to canonical HTTP statuses and codes, hides raw SQL messages and stack traces in production, and emits the error envelope.

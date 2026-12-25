@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { booleanQueryParam } from '../../shared/http/validation';
+import { booleanQueryParam, uuidSchema } from '../../shared/http/validation';
 
 export const listCategoriesQuerySchema = z.strictObject({
   type: z.enum(['income', 'expense']).optional(),
@@ -7,13 +7,13 @@ export const listCategoriesQuerySchema = z.strictObject({
 });
 
 export const categoryIdParamsSchema = z.strictObject({
-  categoryId: z.uuid()
+  categoryId: uuidSchema
 });
 
 export const createCategoryBodySchema = z.strictObject({
   name: z.string().trim().min(1).max(100),
   type: z.enum(['income', 'expense']),
-  parentCategoryId: z.uuid().nullable().optional().default(null),
+  parentCategoryId: uuidSchema.nullable().optional().default(null),
   icon: z.string().trim().min(1).max(50).optional().default('tag'),
   color: z.string().trim().min(1).max(32).optional().default('#64748B')
 });

@@ -680,9 +680,6 @@ CREATE INDEX idx_users_plan_tier ON users (plan_tier);
 CREATE INDEX idx_fcm_tokens_user_id ON fcm_tokens (user_id);
 CREATE INDEX idx_user_api_keys_user_active ON user_api_keys (user_id, created_at DESC) WHERE revoked_at IS NULL;
 CREATE INDEX idx_shared_spaces_owner_user_id ON shared_spaces (owner_user_id);
-CREATE INDEX idx_space_memberships_live_lookup
-    ON space_memberships (user_id, space_id)
-    WHERE status IN ('active', 'suspended');
 CREATE INDEX idx_space_memberships_space_joined
     ON space_memberships (space_id, status, joined_at ASC);
 CREATE INDEX idx_invite_codes_space_active
@@ -714,7 +711,6 @@ CREATE INDEX idx_budgeting_rules_income_cat ON budgeting_rules (income_category_
 CREATE INDEX idx_budgeting_rules_created_by ON budgeting_rules (created_by);
 CREATE INDEX idx_budgeting_rule_lines_cat ON budgeting_rule_lines (expense_category_id);
 CREATE INDEX idx_monthly_budgets_category ON monthly_category_budgets (category_id);
-CREATE INDEX idx_monthly_budgets_space_month ON monthly_category_budgets (space_id, year_month);
 
 -- Recurring & Transactions (Open-Month Summary & Paginated Feed)
 CREATE INDEX idx_recurring_due_active ON recurring_schedules (next_run_date) WHERE status = 'active';
@@ -750,7 +746,7 @@ CREATE INDEX idx_debt_contracts_fifo_active
     ON debt_loan_contracts (space_id, party_id, direction, created_at ASC, id ASC)
     WHERE status = 'active';
 CREATE INDEX idx_debt_contracts_due_reminders
-    ON debt_loan_contracts (due_date)
+    ON debt_loan_contracts (space_id, due_date)
     WHERE status = 'active' AND due_date IS NOT NULL;
 CREATE INDEX idx_debt_contracts_party ON debt_loan_contracts (party_id);
 CREATE INDEX idx_debt_contracts_created_by ON debt_loan_contracts (created_by);
@@ -773,6 +769,8 @@ CREATE INDEX idx_asset_trades_created_by ON asset_trades (created_by);
 
 -- Notifications & Jobs
 CREATE INDEX idx_notifications_space_created ON notifications (space_id, created_at DESC);
+CREATE INDEX idx_notif_recipients_user_all
+    ON notification_recipients (user_id, notification_id DESC);
 CREATE INDEX idx_notif_recipients_user_unread
     ON notification_recipients (user_id, notification_id DESC)
     WHERE is_read = false;
@@ -874,6 +872,8 @@ COMMIT;
 ## 8. Supabase `pg_cron` + `pg_net` Job Configuration Reference
 
 Scheduled jobs run via Supabase extensions `pg_cron` and `pg_net` calling the Vercel `syd1` endpoints, retrieving the endpoint URL and `CRON_SECRET` from Supabase Vault (never hardcoded in migrations):
+
+> **Batch Cursor Note (`NFR-01`):** Each internal job invocation processes at most `20` spaces and returns `nextCursorSpaceId` (`null` when finished). Beyond `20` active spaces, schedule a thin orchestrator (e.g., Supabase Edge Function or GitHub Actions loop) to keep invoking the endpoint with `{ "cursorSpaceId": "<nextCursorSpaceId>" }` until `nextCursorSpaceId` is `null`.
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS pg_cron;

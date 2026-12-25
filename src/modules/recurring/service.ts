@@ -1,20 +1,22 @@
 import { getDb } from '../../config/db';
 import { AppDb } from '../../db';
+import { executeRecurringScheduleInTx } from '../../shared/domain/recurringExecutor';
+import { SpaceGuardExecutor, SpaceGuardRepository } from '../../shared/domain/spaceGuards';
 import { AppError } from '../../shared/errors/appError';
 import { ErrorCodes } from '../../shared/errors/errorCodes';
 import { buildPaginationMeta, PaginationMeta } from '../../shared/http/response';
-import { allocateByBudgetingRule, hasValidDanaSisaNote, shouldTriggerBudgetWarning } from '../../shared/money/idr';
+import { hasValidDanaSisaNote } from '../../shared/money/idr';
+import { dispatchFcmBestEffort } from '../../shared/notifications/dispatcher';
 import {
-  dispatchFcmBestEffort,
-  insertBudgetWarningNotificationInTx,
-  PersistedSpaceNotification
-} from '../../shared/notifications/dispatcher';
-import { computeInitialNextRunDateWib, computeNextRunDateWib, RecurringFrequency } from '../../shared/time/recurring';
+  advanceRunDateToAtLeastWib,
+  computeInitialNextRunDateWib,
+  RecurringFrequency
+} from '../../shared/time/recurring';
 import { toWibDateString } from '../../shared/time/wib';
 import { AuthUser, SpaceContext } from '../../shared/types/express';
 import { BudgetingRepository } from '../budgeting/repository';
 import { TransactionsRepository } from '../transactions/repository';
-import { toTransactionDto, TransactionDto } from '../transactions/service';
+import { TransactionDto } from '../transactions/service';
 import { assertOperationalWallet, WalletsRepository } from '../wallets/repository';
 import { RecurringRepository } from './repository';
 import {
@@ -193,7 +195,8 @@ export class RecurringService {
     private readonly walletsRepo: WalletsRepository = new WalletsRepository(),
     private readonly budgetingRepo: BudgetingRepository = new BudgetingRepository(),
     private readonly txRepo: TransactionsRepository = new TransactionsRepository(),
-    private readonly dbProvider: () => Promise<AppDb> = getDb
+    private readonly dbProvider: () => Promise<AppDb> = getDb,
+    private readonly spaceGuard: SpaceGuardExecutor = new SpaceGuardRepository()
   ) {}
 
   async listSchedules(spaceContext: SpaceContext, query: ListRecurringSchedulesQuery): Promise<RecurringScheduleDto[]> {
@@ -218,9 +221,34 @@ export class RecurringService {
       endDate: body.endDate
     });
 
+    const todayWib = toWibDateString();
+    let initialNextRunDate = cadence.nextRunDate;
+    if (body.purpose === 'rule_income' && initialNextRunDate < todayWib) {
+      const advanced = advanceRunDateToAtLeastWib({
+        frequency: 'monthly',
+        currentRunDate: initialNextRunDate,
+        minDate: todayWib,
+        inclusive: true,
+        dayOfMonth: 1,
+        endDate: body.endDate ?? null
+      });
+      if (!advanced) {
+        throw new AppError(
+          ErrorCodes.RECURRING_INVALID_SCHEDULE,
+          400,
+          'rule_income schedule has no upcoming Day-1 occurrence before endDate'
+        );
+      }
+      initialNextRunDate = advanced;
+    }
+
     const db = await this.dbProvider();
     return db.transaction(async (tx) => {
       await this.budgetingRepo.lockSpaceRow(tx, spaceContext.spaceId);
+      await this.spaceGuard.verifyLiveSpaceAccess(tx, spaceContext.spaceId, actor.id, {
+        requireOwner: true,
+        requireActive: true
+      });
 
       const wallet = await this.walletsRepo.findByIdInSpace(tx, spaceContext.spaceId, body.walletId);
       assertOperationalWallet(wallet, 'RDN wallets cannot be used for recurring schedules');
@@ -237,7 +265,7 @@ export class RecurringService {
       if (category.type !== expectedType) {
         throw new AppError(
           ErrorCodes.CATEGORY_TYPE_MISMATCH,
-          422,
+          400,
           `Schedule purpose ${body.purpose} requires an ${expectedType} category`
         );
       }
@@ -263,7 +291,7 @@ export class RecurringService {
         monthOfYear: cadence.monthOfYear,
         startDate: body.startDate,
         endDate: body.endDate ?? null,
-        nextRunDate: cadence.nextRunDate,
+        nextRunDate: initialNextRunDate,
         lastRunDate: null,
         status: 'active',
         note: body.note ?? null,
@@ -276,6 +304,7 @@ export class RecurringService {
 
   async updateSchedule(
     spaceContext: SpaceContext,
+    actor: AuthUser,
     scheduleId: string,
     body: UpdateRecurringScheduleBody
   ): Promise<RecurringScheduleDto> {
@@ -284,6 +313,10 @@ export class RecurringService {
 
     return db.transaction(async (tx) => {
       await this.budgetingRepo.lockSpaceRow(tx, spaceContext.spaceId);
+      await this.spaceGuard.verifyLiveSpaceAccess(tx, spaceContext.spaceId, actor.id, {
+        requireOwner: true,
+        requireActive: true
+      });
 
       const existing = await this.repo.findScheduleByIdInSpace(tx, spaceContext.spaceId, scheduleId);
       if (!existing) {
@@ -303,18 +336,8 @@ export class RecurringService {
       if (!category) {
         throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Category not found');
       }
-      if (nextCategoryId !== existing.categoryId && category.status === 'archived') {
-        throw new AppError(ErrorCodes.CATEGORY_ARCHIVED, 422, 'Target category is archived');
-      }
       if (category.type !== existing.type) {
-        throw new AppError(ErrorCodes.CATEGORY_TYPE_MISMATCH, 422, 'Category type does not match schedule type');
-      }
-      if (existing.purpose === 'fixed_expense' && category.isSystem && !hasValidDanaSisaNote(nextNote)) {
-        throw new AppError(
-          ErrorCodes.DANA_SISA_NOTE_REQUIRED,
-          400,
-          '"Dana Sisa" schedules require a descriptive note with at least 3 non-whitespace characters'
-        );
+        throw new AppError(ErrorCodes.CATEGORY_TYPE_MISMATCH, 400, 'Category type does not match schedule type');
       }
 
       const nextDayOfWeek = body.dayOfWeek !== undefined ? body.dayOfWeek : existing.dayOfWeek;
@@ -336,6 +359,17 @@ export class RecurringService {
       let nextStatus = body.status ?? existing.status;
       let nextRunDate = existing.nextRunDate;
 
+      if ((nextCategoryId !== existing.categoryId || nextStatus === 'active') && category.status === 'archived') {
+        throw new AppError(ErrorCodes.CATEGORY_ARCHIVED, 422, 'Target category is archived');
+      }
+      if (existing.purpose === 'fixed_expense' && category.isSystem && !hasValidDanaSisaNote(nextNote)) {
+        throw new AppError(
+          ErrorCodes.DANA_SISA_NOTE_REQUIRED,
+          400,
+          '"Dana Sisa" schedules require a descriptive note with at least 3 non-whitespace characters'
+        );
+      }
+
       const scheduleWindowChanged =
         body.dayOfWeek !== undefined ||
         body.dayOfMonth !== undefined ||
@@ -344,27 +378,17 @@ export class RecurringService {
         (body.status === 'active' && existing.status === 'paused');
 
       if (scheduleWindowChanged) {
-        let candidate: string | null = existing.lastRunDate
-          ? computeNextRunDateWib({
-              frequency: existing.frequency as RecurringFrequency,
-              currentRunDate: existing.lastRunDate,
-              dayOfWeek: validatedCadence.dayOfWeek,
-              dayOfMonth: validatedCadence.dayOfMonth,
-              monthOfYear: validatedCadence.monthOfYear,
-              endDate: nextEndDate
-            })
-          : validatedCadence.nextRunDate;
-
-        while (candidate !== null && candidate < todayWib) {
-          candidate = computeNextRunDateWib({
-            frequency: existing.frequency as RecurringFrequency,
-            currentRunDate: candidate,
-            dayOfWeek: validatedCadence.dayOfWeek,
-            dayOfMonth: validatedCadence.dayOfMonth,
-            monthOfYear: validatedCadence.monthOfYear,
-            endDate: nextEndDate
-          });
-        }
+        const anchorDate = existing.lastRunDate ?? validatedCadence.nextRunDate;
+        const candidate = advanceRunDateToAtLeastWib({
+          frequency: existing.frequency as RecurringFrequency,
+          currentRunDate: anchorDate,
+          minDate: todayWib,
+          inclusive: existing.lastRunDate === null,
+          dayOfWeek: validatedCadence.dayOfWeek,
+          dayOfMonth: validatedCadence.dayOfMonth,
+          monthOfYear: validatedCadence.monthOfYear,
+          endDate: nextEndDate
+        });
 
         if (candidate === null) {
           nextStatus = 'paused';
@@ -373,7 +397,7 @@ export class RecurringService {
         }
       }
 
-      const updated = await this.repo.updateSchedule(tx, existing.id, {
+      const updated = await this.repo.updateSchedule(tx, spaceContext.spaceId, existing.id, {
         amount: body.amount ?? Number(existing.amount),
         walletId: nextWalletId,
         categoryId: nextCategoryId,
@@ -391,19 +415,27 @@ export class RecurringService {
     });
   }
 
-  async deleteSchedule(spaceContext: SpaceContext, scheduleId: string): Promise<{ deleted: true; id: string }> {
+  async deleteSchedule(
+    spaceContext: SpaceContext,
+    actor: AuthUser,
+    scheduleId: string
+  ): Promise<{ deleted: true; id: string }> {
     const db = await this.dbProvider();
     const now = new Date();
 
     return db.transaction(async (tx) => {
       await this.budgetingRepo.lockSpaceRow(tx, spaceContext.spaceId);
+      await this.spaceGuard.verifyLiveSpaceAccess(tx, spaceContext.spaceId, actor.id, {
+        requireOwner: true,
+        requireActive: true
+      });
 
       const existing = await this.repo.findScheduleByIdInSpace(tx, spaceContext.spaceId, scheduleId);
       if (!existing) {
         throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Recurring schedule not found');
       }
 
-      await this.repo.softDeleteSchedule(tx, existing.id, now);
+      await this.repo.softDeleteSchedule(tx, spaceContext.spaceId, existing.id, now);
       return { deleted: true as const, id: existing.id };
     });
   }
@@ -431,10 +463,14 @@ export class RecurringService {
     const now = new Date();
     const occurredDate = toWibDateString(now);
     const yearMonth = occurredDate.slice(0, 7);
-    let pendingNotification: PersistedSpaceNotification | null = null;
 
-    const result = await db.transaction(async (tx) => {
+    const { result, notifications } = await db.transaction(async (tx) => {
       await this.budgetingRepo.lockSpaceRow(tx, spaceContext.spaceId);
+      await this.spaceGuard.verifyLiveSpaceAccess(tx, spaceContext.spaceId, actor.id, {
+        requireOwner: true,
+        requireActive: true
+      });
+      await this.spaceGuard.assertMonthNotSealed(tx, spaceContext.spaceId, yearMonth);
 
       const log = await this.repo.lockExecutionLogByIdInSpace(tx, spaceContext.spaceId, logId);
       if (!log) {
@@ -444,216 +480,42 @@ export class RecurringService {
         throw new AppError(ErrorCodes.RECURRING_RETRY_NOT_FAILED, 409, 'Only failed recurring logs can be retried');
       }
 
-      const schedule = await this.repo.findScheduleByIdInSpace(tx, spaceContext.spaceId, log.schedule_id);
+      const schedule = await this.repo.findScheduleByIdIncludingDeleted(tx, spaceContext.spaceId, log.schedule_id);
       if (!schedule) {
         throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Parent recurring schedule not found');
       }
 
-      const [wallet] = await this.walletsRepo.lockWalletsInOrder(tx, spaceContext.spaceId, [schedule.walletId]);
-      assertOperationalWallet(wallet, 'RDN wallets cannot be used for recurring retries');
+      const executed = await executeRecurringScheduleInTx(tx, {
+        schedule,
+        occurredDate,
+        actorUserId: actor.id,
+        now,
+        walletsRepo: this.walletsRepo,
+        budgetingRepo: this.budgetingRepo,
+        txRepo: this.txRepo
+      });
 
-      const [scheduleCat] = await this.budgetingRepo.findCategoriesByIdsInSpace(tx, spaceContext.spaceId, [
-        schedule.categoryId
-      ]);
-      if (!scheduleCat) {
-        throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Schedule category not found');
-      }
-      if (scheduleCat.status === 'archived') {
-        throw new AppError(ErrorCodes.CATEGORY_ARCHIVED, 422, 'Schedule category is archived');
-      }
+      const updatedLog = await this.repo.markLogManuallyRetried(
+        tx,
+        spaceContext.spaceId,
+        log.id,
+        executed.transactionDto.id,
+        actor.id,
+        now
+      );
 
-      const amount = Number(schedule.amount);
-      let createdTxDto: TransactionDto;
-
-      if (schedule.purpose === 'fixed_expense') {
-        if (wallet.balance < amount) {
-          throw new AppError(ErrorCodes.INSUFFICIENT_WALLET_BALANCE, 422, 'Insufficient wallet balance');
-        }
-
-        const [targetBudget] = await this.budgetingRepo.ensureAndLockMonthlyBudgets(
-          tx,
-          spaceContext.spaceId,
-          yearMonth,
-          [schedule.categoryId]
-        );
-        if (targetBudget.remaining_balance < amount) {
-          throw new AppError(ErrorCodes.INSUFFICIENT_CATEGORY_BUDGET, 422, 'Insufficient monthly category budget');
-        }
-
-        const newWalletBal = wallet.balance - amount;
-        const newSpent = targetBudget.spent_amount + amount;
-        const newRemaining = targetBudget.remaining_balance - amount;
-        const warn =
-          !scheduleCat.isSystem &&
-          shouldTriggerBudgetWarning(targetBudget.allocated_amount, newSpent, targetBudget.warning_notified);
-
-        await this.walletsRepo.updateWalletBalance(tx, wallet.id, newWalletBal, now);
-        await this.budgetingRepo.updateMonthlyBudgetRow(
-          tx,
-          targetBudget.id,
-          {
-            allocatedAmount: targetBudget.allocated_amount,
-            spentAmount: newSpent,
-            remainingBalance: newRemaining,
-            warningNotified: targetBudget.warning_notified || warn
-          },
-          now
-        );
-
-        const createdTx = await this.txRepo.insertTransaction(tx, {
-          spaceId: spaceContext.spaceId,
-          type: 'expense',
-          walletId: wallet.id,
-          categoryId: scheduleCat.id,
-          amount,
-          occurredDate,
-          occurredAt: now,
-          yearMonth,
-          note: schedule.note,
-          source: 'recurring',
-          ocrSubmissionKey: null,
-          recurringScheduleId: schedule.id,
-          createdBy: actor.id,
-          updatedBy: null
-        });
-
-        if (warn) {
-          pendingNotification = await insertBudgetWarningNotificationInTx(tx, {
-            spaceId: spaceContext.spaceId,
-            categoryId: scheduleCat.id,
-            categoryName: scheduleCat.name,
-            yearMonth,
-            spentAmount: newSpent,
-            allocatedAmount: targetBudget.allocated_amount
-          });
-        }
-
-        createdTxDto = toTransactionDto(createdTx, {
-          walletBalance: newWalletBal,
-          categoryRemainingBalance: newRemaining
-        });
-      } else {
-        // rule_income retry
-        const danaSisa = await this.budgetingRepo.findDanaSisaCategory(tx, spaceContext.spaceId);
-        if (!danaSisa) {
-          throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'System "Dana Sisa" category not found');
-        }
-
-        const activeRule = await this.budgetingRepo.findActiveRule(tx, spaceContext.spaceId);
-        const allocationRows: Array<{
-          categoryId: string;
-          allocationKind: 'rule' | 'rounding_remainder';
-          amount: number;
-        }> = [];
-
-        if (activeRule && activeRule.incomeCategoryId === schedule.categoryId) {
-          const lines = await this.budgetingRepo.listRuleLinesByRuleIds(tx, [activeRule.id]);
-          const allActive = lines.every((l) => l.categoryStatus === 'active');
-
-          if (lines.length > 0 && allActive) {
-            const split = allocateByBudgetingRule(
-              amount,
-              lines.map((l) => ({ expenseCategoryId: l.expenseCategoryId, percentage: Number(l.percentage) }))
-            );
-            for (const item of split.allocations) {
-              if (item.amount > 0) {
-                allocationRows.push({
-                  categoryId: item.expenseCategoryId,
-                  allocationKind: 'rule',
-                  amount: item.amount
-                });
-              }
-            }
-            if (split.danaSisaRemainder > 0) {
-              allocationRows.push({
-                categoryId: danaSisa.id,
-                allocationKind: 'rounding_remainder',
-                amount: split.danaSisaRemainder
-              });
-            }
-          }
-        }
-
-        if (allocationRows.length === 0) {
-          allocationRows.push({
-            categoryId: danaSisa.id,
-            allocationKind: 'rule',
-            amount
-          });
-        }
-
-        const lockedBudgets = await this.budgetingRepo.ensureAndLockMonthlyBudgets(
-          tx,
-          spaceContext.spaceId,
-          yearMonth,
-          allocationRows.map((a) => a.categoryId)
-        );
-        const budgetByCatId = new Map(lockedBudgets.map((b) => [b.category_id, b]));
-
-        const newWalletBal = wallet.balance + amount;
-        await this.walletsRepo.updateWalletBalance(tx, wallet.id, newWalletBal, now);
-
-        const createdTx = await this.txRepo.insertTransaction(tx, {
-          spaceId: spaceContext.spaceId,
-          type: 'income',
-          walletId: wallet.id,
-          categoryId: schedule.categoryId,
-          amount,
-          occurredDate,
-          occurredAt: now,
-          yearMonth,
-          note: schedule.note,
-          source: 'recurring',
-          ocrSubmissionKey: null,
-          recurringScheduleId: schedule.id,
-          createdBy: actor.id,
-          updatedBy: null
-        });
-
-        await this.txRepo.insertAllocations(
-          tx,
-          allocationRows.map((a) => ({
-            spaceId: spaceContext.spaceId,
-            transactionId: createdTx.id,
-            categoryId: a.categoryId,
-            allocationKind: a.allocationKind,
-            amount: a.amount
-          }))
-        );
-
-        for (const a of allocationRows) {
-          const b = budgetByCatId.get(a.categoryId)!;
-          b.allocated_amount += a.amount;
-          b.remaining_balance += a.amount;
-        }
-        for (const b of budgetByCatId.values()) {
-          await this.budgetingRepo.updateMonthlyBudgetRow(
-            tx,
-            b.id,
-            {
-              allocatedAmount: b.allocated_amount,
-              spentAmount: b.spent_amount,
-              remainingBalance: b.remaining_balance,
-              warningNotified: b.warning_notified
-            },
-            now
-          );
-        }
-
-        createdTxDto = toTransactionDto(createdTx, {
-          walletBalance: newWalletBal,
-          allocations: allocationRows
-        });
-      }
-
-      const updatedLog = await this.repo.markLogManuallyRetried(tx, log.id, createdTxDto.id, actor.id, now);
       return {
-        log: toExecutionLogDto(updatedLog),
-        transaction: createdTxDto
+        result: {
+          log: toExecutionLogDto(updatedLog),
+          transaction: executed.transactionDto
+        },
+        notifications: executed.notifications
       };
     });
 
-    await dispatchFcmBestEffort(db, pendingNotification);
+    for (const notif of notifications) {
+      await dispatchFcmBestEffort(db, notif);
+    }
     return result;
   }
 }

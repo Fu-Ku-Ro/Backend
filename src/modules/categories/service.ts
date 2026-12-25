@@ -1,17 +1,19 @@
 import { getDb } from '../../config/db';
 import { AppDb } from '../../db';
+import { SpaceGuardExecutor, SpaceGuardRepository } from '../../shared/domain/spaceGuards';
 import { AppError } from '../../shared/errors/appError';
 import { ErrorCodes } from '../../shared/errors/errorCodes';
 import { isUniqueViolation } from '../../shared/errors/pgErrors';
 import { toWibYearMonth } from '../../shared/time/wib';
-import { SpaceContext } from '../../shared/types/express';
+import { AuthUser, SpaceContext } from '../../shared/types/express';
 import { CategoriesRepository } from './repository';
 import { CreateCategoryBody, ListCategoriesQuery, UpdateCategoryBody } from './schema';
 
 export class CategoriesService {
   constructor(
     private readonly repo: CategoriesRepository = new CategoriesRepository(),
-    private readonly dbProvider: () => Promise<AppDb> = getDb
+    private readonly dbProvider: () => Promise<AppDb> = getDb,
+    private readonly spaceGuard: SpaceGuardExecutor = new SpaceGuardRepository()
   ) {}
 
   async listCategories(space: SpaceContext, query: ListCategoriesQuery) {
@@ -33,13 +35,18 @@ export class CategoriesService {
     }));
   }
 
-  async createCategory(space: SpaceContext, body: CreateCategoryBody) {
+  async createCategory(space: SpaceContext, actor: AuthUser, body: CreateCategoryBody) {
     const db = await this.dbProvider();
 
     try {
       const created = await db.transaction(async (tx) => {
+        await this.repo.lockSpaceRow(tx, space.spaceId);
+        await this.spaceGuard.verifyLiveSpaceAccess(tx, space.spaceId, actor.id, {
+          requireOwner: true,
+          requireActive: true
+        });
+
         if (body.parentCategoryId) {
-          await this.repo.lockSpaceRow(tx, space.spaceId);
           const parent = await this.repo.findByIdInSpace(tx, space.spaceId, body.parentCategoryId);
           if (!parent) {
             throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Parent category not found');
@@ -95,12 +102,16 @@ export class CategoriesService {
     }
   }
 
-  async updateCategory(space: SpaceContext, categoryId: string, body: UpdateCategoryBody) {
+  async updateCategory(space: SpaceContext, actor: AuthUser, categoryId: string, body: UpdateCategoryBody) {
     const db = await this.dbProvider();
 
     try {
       const updated = await db.transaction(async (tx) => {
         await this.repo.lockSpaceRow(tx, space.spaceId);
+        await this.spaceGuard.verifyLiveSpaceAccess(tx, space.spaceId, actor.id, {
+          requireOwner: true,
+          requireActive: true
+        });
         const existing = await this.repo.findByIdInSpace(tx, space.spaceId, categoryId);
         if (!existing) {
           throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Category not found');
@@ -137,12 +148,16 @@ export class CategoriesService {
     }
   }
 
-  async archiveCategory(space: SpaceContext, categoryId: string) {
+  async archiveCategory(space: SpaceContext, actor: AuthUser, categoryId: string) {
     const db = await this.dbProvider();
     const currentYearMonth = toWibYearMonth();
 
     await db.transaction(async (tx) => {
       await this.repo.lockSpaceRow(tx, space.spaceId);
+      await this.spaceGuard.verifyLiveSpaceAccess(tx, space.spaceId, actor.id, {
+        requireOwner: true,
+        requireActive: true
+      });
       const existing = await this.repo.findByIdInSpace(tx, space.spaceId, categoryId);
       if (!existing) {
         throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Category not found');
@@ -187,6 +202,7 @@ export class CategoriesService {
       }
 
       await this.repo.archive(tx, space.spaceId, categoryId);
+      await this.repo.deletePermissionsForCategory(tx, space.spaceId, categoryId);
     });
 
     return { id: categoryId, status: 'archived' as const };

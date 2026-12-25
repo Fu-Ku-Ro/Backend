@@ -1,12 +1,19 @@
 import { z } from 'zod';
-import { booleanQueryParam, wibDateSchema } from '../../shared/http/validation';
+import {
+  booleanQueryParam,
+  safeIdrAmountSchema,
+  safeIdrNonNegativeSchema,
+  safePageSchema,
+  uuidSchema,
+  wibDateSchema
+} from '../../shared/http/validation';
 
 export const listWalletsQuerySchema = z.strictObject({
   includeArchived: booleanQueryParam.optional().default(false)
 });
 
 export const walletIdParamsSchema = z.strictObject({
-  walletId: z.uuid()
+  walletId: uuidSchema
 });
 
 export const createWalletBodySchema = z.strictObject({
@@ -24,26 +31,31 @@ export const updateWalletBodySchema = z
     message: 'At least one field must be provided'
   });
 
-export const listWalletOpsQuerySchema = z.strictObject({
-  page: z.coerce.number().int().min(1).optional().default(1),
-  limit: z.coerce.number().int().min(1).max(100).optional().default(20),
-  walletId: z.uuid().optional(),
-  fromDate: wibDateSchema.optional(),
-  toDate: wibDateSchema.optional()
-});
+export const listWalletOpsQuerySchema = z
+  .strictObject({
+    page: safePageSchema,
+    limit: z.coerce.number().int().min(1).max(100).optional().default(20),
+    walletId: uuidSchema.optional(),
+    fromDate: wibDateSchema.optional(),
+    toDate: wibDateSchema.optional()
+  })
+  .refine((q) => !q.fromDate || !q.toDate || q.fromDate <= q.toDate, {
+    message: 'fromDate cannot be later than toDate',
+    path: ['fromDate']
+  });
 
 export const createTransferBodySchema = z.strictObject({
-  sourceWalletId: z.uuid(),
-  destWalletId: z.uuid(),
-  amount: z.number().int().positive(),
+  sourceWalletId: uuidSchema,
+  destWalletId: uuidSchema,
+  amount: safeIdrAmountSchema,
   occurredDate: wibDateSchema,
   rdnConfirmed: z.boolean().optional().default(false),
   note: z.string().trim().max(500).nullable().optional().default(null)
 });
 
 export const createAdjustmentBodySchema = z.strictObject({
-  walletId: z.uuid(),
-  targetBalance: z.number().int().min(0),
+  walletId: uuidSchema,
+  targetBalance: safeIdrNonNegativeSchema,
   occurredDate: wibDateSchema,
   note: z.string().trim().max(500).nullable().optional().default(null)
 });

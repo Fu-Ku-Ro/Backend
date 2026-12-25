@@ -1,11 +1,13 @@
 import { getDb } from '../../config/db';
 import { DEFAULT_TIER_CONFIGS } from '../../config/tiers';
 import { AppDb } from '../../db';
+import { SpaceGuardExecutor, SpaceGuardRepository } from '../../shared/domain/spaceGuards';
 import { computeAdditionalWalletStatusesForTier } from '../../shared/domain/tierEnforcement';
 import { AppError } from '../../shared/errors/appError';
 import { ErrorCodes } from '../../shared/errors/errorCodes';
 import { isUniqueViolation } from '../../shared/errors/pgErrors';
 import { buildPaginationMeta } from '../../shared/http/response';
+import { assertSafeIdrSum } from '../../shared/money/idr';
 import {
   dispatchFcmBestEffort,
   insertSpaceNotificationInTx,
@@ -26,7 +28,8 @@ import {
 export class WalletsService {
   constructor(
     private readonly repo: WalletsRepository = new WalletsRepository(),
-    private readonly dbProvider: () => Promise<AppDb> = getDb
+    private readonly dbProvider: () => Promise<AppDb> = getDb,
+    private readonly spaceGuard: SpaceGuardExecutor = new SpaceGuardRepository()
   ) {}
 
   async listWallets(space: SpaceContext, query: ListWalletsQuery) {
@@ -44,15 +47,19 @@ export class WalletsService {
     }));
   }
 
-  async createWallet(space: SpaceContext, body: CreateWalletBody) {
+  async createWallet(space: SpaceContext, actor: AuthUser, body: CreateWalletBody) {
     const db = await this.dbProvider();
 
     try {
       return await db.transaction(async (tx) => {
         await this.repo.lockSpaceRow(tx, space.spaceId);
+        const liveSpace = await this.spaceGuard.verifyLiveSpaceAccess(tx, space.spaceId, actor.id, {
+          requireOwner: true,
+          requireActive: true
+        });
 
         const tierConfig =
-          (await this.repo.findTierConfig(tx, space.ownerTier)) ?? DEFAULT_TIER_CONFIGS[space.ownerTier];
+          (await this.repo.findTierConfig(tx, liveSpace.ownerTier)) ?? DEFAULT_TIER_CONFIGS[liveSpace.ownerTier];
 
         if (tierConfig.additionalWalletLimit !== null) {
           const allWallets = await this.repo.listBySpace(tx, space.spaceId, false);
@@ -92,11 +99,15 @@ export class WalletsService {
     }
   }
 
-  async updateWallet(space: SpaceContext, walletId: string, body: UpdateWalletBody) {
+  async updateWallet(space: SpaceContext, actor: AuthUser, walletId: string, body: UpdateWalletBody) {
     const db = await this.dbProvider();
     try {
       const updated = await db.transaction(async (tx) => {
         await this.repo.lockSpaceRow(tx, space.spaceId);
+        await this.spaceGuard.verifyLiveSpaceAccess(tx, space.spaceId, actor.id, {
+          requireOwner: true,
+          requireActive: true
+        });
         const existing = await this.repo.findByIdInSpace(tx, space.spaceId, walletId);
         if (!existing) {
           throw new AppError(ErrorCodes.RESOURCE_NOT_FOUND, 404, 'Wallet not found');
@@ -125,10 +136,14 @@ export class WalletsService {
     }
   }
 
-  async archiveWallet(space: SpaceContext, walletId: string) {
+  async archiveWallet(space: SpaceContext, actor: AuthUser, walletId: string) {
     const db = await this.dbProvider();
     await db.transaction(async (tx) => {
       await this.repo.lockSpaceRow(tx, space.spaceId);
+      const liveSpace = await this.spaceGuard.verifyLiveSpaceAccess(tx, space.spaceId, actor.id, {
+        requireOwner: true,
+        requireActive: true
+      });
       const locked = await this.repo.lockWalletsInOrder(tx, space.spaceId, [walletId]);
       const wallet = locked[0];
       if (!wallet) {
@@ -162,8 +177,10 @@ export class WalletsService {
       await this.repo.archiveWallet(tx, space.spaceId, walletId);
 
       // Re-activate earliest blocked additional wallet if space quota allows
-      const tierConfig = (await this.repo.findTierConfig(tx, space.ownerTier)) ?? DEFAULT_TIER_CONFIGS[space.ownerTier];
+      const tierConfig =
+        (await this.repo.findTierConfig(tx, liveSpace.ownerTier)) ?? DEFAULT_TIER_CONFIGS[liveSpace.ownerTier];
       const remaining = await this.repo.listBySpace(tx, space.spaceId, true);
+      const existingStatusMap = new Map(remaining.map((w) => [w.id, w.status]));
       const recomputed = computeAdditionalWalletStatusesForTier(
         remaining.map((w) => ({
           id: w.id,
@@ -174,7 +191,9 @@ export class WalletsService {
         tierConfig.additionalWalletLimit
       );
       for (const next of recomputed) {
-        await this.repo.updateWalletStatus(tx, next.id, next.status);
+        if (existingStatusMap.get(next.id) !== next.status) {
+          await this.repo.updateWalletStatus(tx, next.id, next.status);
+        }
       }
     });
 
@@ -216,6 +235,12 @@ export class WalletsService {
 
     const result = await db.transaction(async (tx) => {
       await this.repo.lockSpaceRow(tx, space.spaceId);
+      await this.spaceGuard.verifyLiveSpaceAccess(tx, space.spaceId, actor.id, {
+        requireOwner: true,
+        requireActive: true
+      });
+      await this.spaceGuard.assertMonthNotSealed(tx, space.spaceId, body.occurredDate.slice(0, 7));
+
       const locked = await this.repo.lockWalletsInOrder(tx, space.spaceId, [body.sourceWalletId, body.destWalletId]);
 
       const source = locked.find((w) => w.id === body.sourceWalletId);
@@ -250,7 +275,7 @@ export class WalletsService {
       }
 
       const newSourceBalance = source.balance - body.amount;
-      const newDestBalance = dest.balance + body.amount;
+      const newDestBalance = assertSafeIdrSum(dest.balance, body.amount, 'walletBalance');
       await this.repo.updateWalletBalance(tx, source.id, newSourceBalance);
       await this.repo.updateWalletBalance(tx, dest.id, newDestBalance);
 
@@ -261,7 +286,7 @@ export class WalletsService {
         amount: body.amount,
         occurredDate: body.occurredDate,
         occurredAt: new Date(),
-        rdnConfirmed: body.rdnConfirmed,
+        rdnConfirmed: involvesRdn ? body.rdnConfirmed : false,
         note: body.note,
         createdBy: actor.id
       });
@@ -326,6 +351,12 @@ export class WalletsService {
 
     const result = await db.transaction(async (tx) => {
       await this.repo.lockSpaceRow(tx, space.spaceId);
+      await this.spaceGuard.verifyLiveSpaceAccess(tx, space.spaceId, actor.id, {
+        requireOwner: true,
+        requireActive: true
+      });
+      await this.spaceGuard.assertMonthNotSealed(tx, space.spaceId, body.occurredDate.slice(0, 7));
+
       const locked = await this.repo.lockWalletsInOrder(tx, space.spaceId, [body.walletId]);
       const wallet = locked[0];
       if (!wallet) {

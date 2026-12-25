@@ -25,7 +25,7 @@ export async function getDb(): Promise<AppDb> {
         const databaseUrl = requireEnvVar('DATABASE_URL');
         const client = postgres(databaseUrl, {
           prepare: false,
-          max: 5,
+          max: 3,
           // Disable wire pipelining on Supabase Transaction Pooler (port 6543) so Promise.all queries never deadlock Supavisor
           max_pipeline: 1,
           idle_timeout: 20,

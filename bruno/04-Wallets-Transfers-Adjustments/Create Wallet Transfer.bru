@@ -1,0 +1,26 @@
+meta {
+  name: Create Wallet Transfer
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/api/v1/wallet-transfers
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+body:json {
+  {
+    "sourceWalletId": "00000000-0000-4000-8000-000000000001",
+    "destWalletId": "00000000-0000-4000-8000-000000000002",
+    "amount": 100000,
+    "occurredDate": "2026-12-25",
+    "rdnConfirmed": false,
+    "note": "Transfer antar wallet"
+  }
+}

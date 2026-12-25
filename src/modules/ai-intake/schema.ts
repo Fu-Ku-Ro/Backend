@@ -1,6 +1,5 @@
 import { z } from 'zod';
-
-const DATE_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+import { wibDateSchema } from '../../shared/http/validation';
 
 export const aiIngestBodySchema = z
   .strictObject({
@@ -8,7 +7,7 @@ export const aiIngestBodySchema = z
     sourceChannel: z.enum(['telegram', 'web', 'android', 'ios', 'external']),
     mode: z.enum(['preview', 'commit']),
     idempotencyKey: z.string().trim().min(8).max(128).nullable().optional(),
-    occurredDate: z.string().regex(DATE_RE, 'occurredDate must be YYYY-MM-DD').optional()
+    occurredDate: wibDateSchema.optional()
   })
   .superRefine((data, ctx) => {
     if (data.mode === 'commit' && (!data.idempotencyKey || data.idempotencyKey.trim().length < 8)) {

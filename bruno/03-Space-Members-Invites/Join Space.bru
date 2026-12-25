@@ -1,0 +1,21 @@
+meta {
+  name: Join Space
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/api/v1/space/join
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+body:json {
+  {
+    "code": "FKR-XXXX-YYYY"
+  }
+}

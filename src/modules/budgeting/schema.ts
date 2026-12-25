@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { uuidSchema } from '../../shared/http/validation';
 
 const YEAR_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
@@ -11,11 +12,11 @@ export const listBudgetingRulesQuerySchema = z.strictObject({
 });
 
 export const createBudgetingRuleBodySchema = z.strictObject({
-  incomeCategoryId: z.uuid(),
+  incomeCategoryId: uuidSchema,
   lines: z
     .array(
       z.strictObject({
-        expenseCategoryId: z.uuid(),
+        expenseCategoryId: uuidSchema,
         percentage: z.number().int().min(1).max(100)
       })
     )

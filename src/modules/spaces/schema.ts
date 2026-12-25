@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { uuidSchema } from '../../shared/http/validation';
 
 export const createSpaceBodySchema = z.strictObject({
   name: z.string().trim().min(1).max(120)
@@ -13,15 +14,15 @@ export const joinSpaceBodySchema = z.strictObject({
 });
 
 export const membershipIdParamsSchema = z.strictObject({
-  membershipId: z.uuid()
+  membershipId: uuidSchema
 });
 
 export const inviteIdParamsSchema = z.strictObject({
-  inviteId: z.uuid()
+  inviteId: uuidSchema
 });
 
 export const transferOwnershipBodySchema = z.strictObject({
-  targetMembershipId: z.uuid(),
+  targetMembershipId: uuidSchema,
   confirmDowngrade: z.boolean().optional().default(false)
 });
 

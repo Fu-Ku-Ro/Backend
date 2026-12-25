@@ -42,9 +42,10 @@ describe('IDR budgeting, FIFO, asset math, and decimal precision', () => {
     );
   });
 
-  it('computes Dana Sisa monthly window usage percentage accurately', () => {
+  it('computes Dana Sisa monthly window usage percentage accurately with exact half-up BigInt rounding', () => {
     expect(calculateDanaSisaUsagePct(0, 0, 0)).toBe(0);
     expect(calculateDanaSisaUsagePct(500_000, 150_001, 200_000)).toBe(30.77);
+    expect(calculateDanaSisaUsagePct(4_000, 0, 43)).toBe(1.08);
   });
 
   it('triggers budget warning once at >= 80% spend', () => {

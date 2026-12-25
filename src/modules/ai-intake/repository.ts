@@ -12,7 +12,7 @@ import { AppError } from '../../shared/errors/appError';
 import { ErrorCodes } from '../../shared/errors/errorCodes';
 
 export interface SpaceCatalogForAi {
-  wallets: Array<{ id: string; name: string; type: string; isDefault: boolean }>;
+  wallets: Array<{ id: string; name: string; type: string; status: string; isDefault: boolean }>;
   expenseCategories: Array<{ id: string; name: string; isSystem: boolean; permitted: boolean }>;
   debtParties: Array<{ id: string; name: string }>;
 }
@@ -78,9 +78,11 @@ export class AiIntakeRepository {
       const dayCount = Number(countRows[0]?.day_count ?? 0);
 
       if (minuteCount >= input.minuteLimit || dayCount >= input.dayLimit) {
+        const retryAfterSeconds = minuteCount >= input.minuteLimit ? 60 : 3600;
         throw new AppError(ErrorCodes.RATE_LIMIT_EXCEEDED, 429, 'AI intake rate limit exceeded', {
           minuteLimit: input.minuteLimit,
-          dayLimit: input.dayLimit
+          dayLimit: input.dayLimit,
+          retryAfterSeconds
         });
       }
 
@@ -155,10 +157,11 @@ export class AiIntakeRepository {
           id: wallets.id,
           name: wallets.name,
           type: wallets.type,
+          status: wallets.status,
           isDefault: wallets.isDefault
         })
         .from(wallets)
-        .where(and(eq(wallets.spaceId, spaceId), eq(wallets.status, 'active'), ne(wallets.type, 'rdn'))),
+        .where(and(eq(wallets.spaceId, spaceId), ne(wallets.status, 'archived'))),
       db
         .select({
           id: categories.id,

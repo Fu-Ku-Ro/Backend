@@ -158,7 +158,13 @@ export class BudgetingRepository {
     }));
   }
 
-  async updateMonthlyBudgetRow(tx: DbExecutor, budgetId: string, update: BudgetRowUpdate, now: Date): Promise<void> {
+  async updateMonthlyBudgetRow(
+    tx: DbExecutor,
+    spaceId: string,
+    budgetId: string,
+    update: BudgetRowUpdate,
+    now: Date
+  ): Promise<void> {
     await tx
       .update(monthlyCategoryBudgets)
       .set({
@@ -168,7 +174,7 @@ export class BudgetingRepository {
         warningNotified: update.warningNotified,
         updatedAt: now
       })
-      .where(eq(monthlyCategoryBudgets.id, budgetId));
+      .where(and(eq(monthlyCategoryBudgets.id, budgetId), eq(monthlyCategoryBudgets.spaceId, spaceId)));
   }
 
   async listRules(db: DbExecutor, spaceId: string, status?: 'active' | 'scheduled' | 'historical' | 'canceled') {
@@ -218,14 +224,14 @@ export class BudgetingRepository {
       .orderBy(asc(categories.name), asc(budgetingRuleLines.id));
   }
 
-  async cancelRule(tx: DbExecutor, ruleId: string, now: Date) {
+  async cancelRule(tx: DbExecutor, spaceId: string, ruleId: string, now: Date) {
     await tx
       .update(budgetingRules)
       .set({
         status: 'canceled',
         updatedAt: now
       })
-      .where(eq(budgetingRules.id, ruleId));
+      .where(and(eq(budgetingRules.id, ruleId), eq(budgetingRules.spaceId, spaceId)));
   }
 
   async createRuleWithLines(

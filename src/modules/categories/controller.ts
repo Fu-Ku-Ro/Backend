@@ -18,7 +18,7 @@ export class CategoriesController {
 
   createCategory = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.createCategory(req.spaceContext!, req.body);
+      const result = await this.service.createCategory(req.spaceContext!, req.user!, req.body);
       sendCreated(res, result);
       return;
     } catch (err) {
@@ -28,7 +28,12 @@ export class CategoriesController {
 
   updateCategory = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.updateCategory(req.spaceContext!, String(req.params.categoryId), req.body);
+      const result = await this.service.updateCategory(
+        req.spaceContext!,
+        req.user!,
+        String(req.params.categoryId),
+        req.body
+      );
       sendSuccess(res, result);
       return;
     } catch (err) {
@@ -38,7 +43,7 @@ export class CategoriesController {
 
   archiveCategory = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.archiveCategory(req.spaceContext!, String(req.params.categoryId));
+      const result = await this.service.archiveCategory(req.spaceContext!, req.user!, String(req.params.categoryId));
       sendSuccess(res, result);
       return;
     } catch (err) {

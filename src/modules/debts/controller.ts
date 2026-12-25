@@ -28,7 +28,7 @@ export class DebtsController {
 
   updateParty = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const result = await this.service.updateParty(req.spaceContext!, String(req.params.partyId), req.body);
+      const result = await this.service.updateParty(req.spaceContext!, req.user!, String(req.params.partyId), req.body);
       sendSuccess(res, result);
       return;
     } catch (err) {
